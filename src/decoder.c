@@ -71,7 +71,7 @@ static int configure(struct morsedec_decoder *d,
 	d->peak_decay = powf(0.8f, d->tick_scale);
 	d->floor_decay = powf(0.99f, d->tick_scale);
 	d->history_size = md_frames(d, 200);
-	d->warmup = d->history_size;
+	d->warmup = md_frames(d, 8);
 	d->merge_period = md_frames(d, 32);
 	d->silent_channel_limit = 2 * md_frames(d, 141);
 	if ((size_t)d->bins >
@@ -573,6 +573,11 @@ size_t md_get_channel_count(const morsedec_decoder_t *d)
 	return d ? d->count : 0;
 }
 
+static const struct md_message *md_channel_snapshot(const struct md_channel *c)
+{
+	return c->preview.count ? &c->preview : &c->message;
+}
+
 int md_get_channel(const morsedec_decoder_t *d, size_t index,
 		   struct morsedec_channel *channel)
 {
@@ -588,7 +593,7 @@ int md_get_channel(const morsedec_decoder_t *d, size_t index,
 	    md_speed(&c->stats),
 	    c->probability,
 	    c->strength,
-	    c->message.count};
+	    md_channel_snapshot(c)->count};
 	return MORSEDEC_SUCCESS;
 }
 
@@ -671,8 +676,9 @@ int md_get_characters(const morsedec_decoder_t *d, uint64_t id,
 	c = find_channel(d, id);
 	if (!c && id)
 		return md_fail(ENOENT);
-	*characters = c ? c->message.chars : NULL;
-	*count = c ? c->message.count : 0;
+	const struct md_message *message = c ? md_channel_snapshot(c) : NULL;
+	*characters = message ? message->chars : NULL;
+	*count = message ? message->count : 0;
 	return MORSEDEC_SUCCESS;
 }
 

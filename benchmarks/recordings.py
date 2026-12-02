@@ -10,6 +10,8 @@ from pathlib import Path
 import sys
 import wave
 
+MORSEDEC_WORD_PROVISIONAL = 6
+
 class Config(C.Structure):
     _fields_ = [("sample_rate", C.c_uint32), ("fft_size", C.c_size_t),
                 ("hop_size", C.c_size_t), ("min_frequency", C.c_float),
@@ -63,6 +65,8 @@ def decode(lib, path):
                 raise RuntimeError("Snapshot query failed")
             for i in range(count.value):
                 ch = chars[i]
+                if ch.word_type == MORSEDEC_WORD_PROVISIONAL
+                    continue
                 records[ch.ordinal] = chr(ch.character) + " " * ch.word_end
 
         try:
@@ -115,7 +119,7 @@ def main():
         fn = getattr(lib, "md_" + name)
         fn.argtypes, fn.restype = types, result
     report = {"abi": args.abi, "library_sha256": hashlib.sha256(args.library.read_bytes()).hexdigest(),
-              "method": "current-channel snapshots by ordinal; uppercase; remove whitespace",
+              "method": "committed current-channel records by ordinal; uppercase; remove whitespace",
               "cases": []}
     for case in json.loads(args.references.read_text())["cases"]:
         path = args.audio / (case["id"] + ".wav")

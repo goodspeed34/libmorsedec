@@ -129,6 +129,10 @@ void md_wfst_durations(const struct morsedec_decoder *d, struct md_channel *c)
 		return;
 	}
 	w->duration_model_valid = 1;
+	/* An open gap needs more than an ordinary element space before the
+	 * best unfinished symbol can appear in a snapshot. */
+	w->preview_gap_frames =
+	    2.25f * expf(c->stats.mean[MD_WFST_INTRA_DURATION]) / d->tick_scale;
 	w->dash_frames =
 	    expf(c->stats.mean[MD_WFST_DASH_DURATION]) / d->tick_scale;
 	c->stats.dirty = 0;
@@ -786,7 +790,16 @@ static void md_wfst_reserve(const struct morsedec_decoder *d,
 		return;
 	md_wfst_collect(w, depth);
 	if (w->free_count < 2 * MD_WFST_BEAM) {
-		md_wfst_lattice_update(d, c, 1);
+		if (w->acquisition_active) {
+			/* The replay ring retains the observations needed for
+			 * final decoding. Release tentative text before pruning
+			 * acoustic histories under pool pressure. */
+			for (int i = 0; i < w->count; i++)
+				w->tokens[w->bank][i].history[1] = 0;
+			md_wfst_collect(w, depth);
+		} else {
+			md_wfst_lattice_update(d, c, 1);
+		}
 		if (w->free_count >= 2 * MD_WFST_BEAM)
 			return;
 		/* Banks are score ordered; preserve the best unfinished state.
@@ -812,8 +825,7 @@ static float md_wfst_word_probability(const struct morsedec_decoder *d,
 	return b / (a + b + 1e-12f);
 }
 
-static unsigned int md_wfst_events(const struct md_channel *c,
-				   const struct md_token *source,
+static unsigned int md_wfst_events(const struct md_token *source,
 				   const struct md_wfst_edge *edge,
 				   uint64_t tick, int low, struct md_token *t,
 				   struct md_wfst_event event[2])
@@ -821,20 +833,19 @@ static unsigned int md_wfst_events(const struct md_channel *c,
 	unsigned int present = 0;
 	int was_on = md_wfst_nodes[source->current_node_id].duration_class < 2;
 	int on = edge->input_label < 2;
+	/* During acquisition the provisional snapshot uses these events.
+	 * Committing text still waits for calibrated replay. */
 	if (edge->output_label && source->mark_tick) {
-		if (!c->wfst.acquisition_active) {
-			present |= 2;
-			event[1] = (struct md_wfst_event){
-			    .start = source->character_start,
-			    .ordinal = source->mark_tick,
-			    .acoustic_score = t->character_score,
-			    .duration =
-				md_wfst_duration(tick - source->run_start),
-			    .word_probability = -1,
-			    .output_label = edge->output_label,
-			    .low = source->character_low,
-			    .domain = 1};
-		}
+		present |= 2;
+		event[1] = (struct md_wfst_event){
+		    .start = source->character_start,
+		    .ordinal = source->mark_tick,
+		    .acoustic_score = t->character_score,
+		    .duration = md_wfst_duration(tick - source->run_start),
+		    .word_probability = -1,
+		    .output_label = edge->output_label,
+		    .low = source->character_low,
+		    .domain = 1};
 		t->character_low = 0;
 		t->mark_tick = 0;
 		t->character_start = 0;
@@ -1319,7 +1330,8 @@ static void md_wfst_step(const struct morsedec_decoder *d, struct md_channel *c,
 	int narrow = md_wfst_narrow_marks(c, low_snr);
 	struct md_token *idle = &w->tokens[w->bank][0];
 	if (w->count == 1 && !idle->current_node_id && !idle->history[0] &&
-	    !idle->history[1] && p_key < w->idle_threshold && !c->stats.dirty &&
+	    (w->acquisition_active || !idle->history[1]) &&
+	    p_key < w->idle_threshold && !c->stats.dirty &&
 	    w->free_count >= 2 * MD_WFST_BEAM) {
 		w->tick = current_tick;
 		md_wfst_idle_step(d, c, current_tick, low_snr);
@@ -1331,10 +1343,11 @@ static void md_wfst_step(const struct morsedec_decoder *d, struct md_channel *c,
 	w->tick = current_tick;
 	idle = &w->tokens[w->bank][0];
 	/* Exact idle shortcut: both onset edges would be outside the beam.
-	 * The previous convergence pass has already committed both histories.
+	 * The previous convergence pass has committed eligible histories.
 	 */
 	if (w->count == 1 && !idle->current_node_id && !idle->history[0] &&
-	    !idle->history[1] && p_key < w->idle_threshold) {
+	    (w->acquisition_active || !idle->history[1]) &&
+	    p_key < w->idle_threshold) {
 		md_wfst_idle_step(d, c, current_tick, low_snr);
 		return;
 	}
@@ -1386,7 +1399,7 @@ static void md_wfst_step(const struct morsedec_decoder *d, struct md_channel *c,
 		int clip_dash = !w->acquisition_active &&
 				kind == MD_WFST_DASH_DURATION &&
 				t->frame_age < dash_frames;
-		uint16_t head = t->history[1];
+		uint16_t head = w->acquisition_active ? 0 : t->history[1];
 		if (!single && head && !w->text_ids[head])
 			md_wfst_identify_text(w, head);
 		for (int j = 0; j < n->edge_count; j++) {
@@ -1447,10 +1460,11 @@ static void md_wfst_step(const struct morsedec_decoder *d, struct md_channel *c,
 		t->accumulated_score = candidate->accumulated_score - best;
 		struct md_wfst_event event[2] = {0};
 		unsigned int present =
-		    md_wfst_events(c, &w->tokens[w->bank][candidate->source],
+		    md_wfst_events(&w->tokens[w->bank][candidate->source],
 				   &md_wfst_edges[candidate->edge],
 				   current_tick, !!low_snr, t, event);
-		if ((present & 2) && event[1].ordinal > c->decode_frame)
+		if (!w->acquisition_active && (present & 2) &&
+		    event[1].ordinal > c->decode_frame)
 			c->decode_frame = event[1].ordinal;
 		for (int domain = 0; domain < 2; domain++)
 			if (present & (1u << domain))
@@ -1551,11 +1565,75 @@ void md_wfst_advance(const struct morsedec_decoder *d, struct md_channel *c,
 		md_wfst_replay(d, c);
 }
 
+static void md_wfst_preview_event(const struct morsedec_decoder *d,
+				  struct md_channel *c,
+				  const struct md_wfst_event *event)
+{
+	const char *text = md_wfst_text(event->output_label);
+	float probability = event->word_probability;
+	if (probability < 0)
+		probability = md_wfst_word_probability(d, c, event->duration);
+	struct morsedec_character chars[2] = {0};
+	size_t count = text[1] ? 2 : 1;
+	for (size_t i = 0; i < count; i++) {
+		chars[i].character = (unsigned char)text[i];
+		chars[i].word_type = MORSEDEC_WORD_PROVISIONAL;
+		chars[i].ordinal = (event->ordinal - 1) * 256 + i;
+		chars[i].low_snr = event->low;
+		chars[i].word_space_probability =
+		    i + 1 == count ? probability : .001f;
+		chars[i].word_end = i + 1 == count && probability > .5f;
+	}
+	md_message_merge(&c->preview, chars, count);
+}
+
+void md_wfst_preview(const struct morsedec_decoder *d, struct md_channel *c)
+{
+	struct md_wfst_decoder *w = &c->wfst;
+	const struct md_token *best = &w->tokens[w->bank][0];
+	const struct md_wfst_node *node = &md_wfst_nodes[best->current_node_id];
+	uint64_t gap = best->mark_tick ? w->tick - best->mark_tick : 0;
+	int pending = best->mark_tick && node->node_type == MD_WFST_GAP_NODE &&
+		      node->output_label > 1 && c->probability < .1f &&
+		      gap >= w->preview_gap_frames;
+	uint64_t committed =
+	    c->message.count
+		? c->message.chars[c->message.count - 1].ordinal / 256 + 1
+		: 0;
+	size_t count = 0;
+	for (uint16_t id = best->history[1];
+	     id && count < MORSEDEC_MESSAGE_CAPACITY &&
+	     w->history[id].event.ordinal > committed;
+	     id = w->history[id].parent)
+		w->trace[count++] = id;
+	c->preview.count = 0;
+	if (!count && (!pending || best->mark_tick <= committed))
+		return;
+
+	memcpy(c->preview.chars, c->message.chars,
+	       c->message.count * sizeof(c->message.chars[0]));
+	c->preview.count = c->message.count;
+	while (count)
+		md_wfst_preview_event(d, c,
+				      &w->history[w->trace[--count]].event);
+	if (pending && best->mark_tick > committed) {
+		struct md_wfst_event event = {
+		    .ordinal = best->mark_tick,
+		    .duration = md_wfst_duration(gap),
+		    .word_probability = -1,
+		    .output_label = node->output_label,
+		    .low = best->character_low,
+		};
+		md_wfst_preview_event(d, c, &event);
+	}
+}
+
 void md_wfst_flush(const struct morsedec_decoder *d, struct md_channel *c)
 {
 	struct md_wfst_decoder *w = &c->wfst;
 	if (w->sealed)
 		return;
+	c->preview.count = 0;
 	md_stats_release(d, c);
 	if (w->acquisition_active)
 		md_wfst_replay(d, c);

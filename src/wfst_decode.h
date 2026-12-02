@@ -97,7 +97,8 @@ struct md_wfst_decoder {
 	unsigned int text_slot_count;
 	unsigned int bucket_count;
 	double survival[5], duration_sigma[5];
-	float idle_start, idle_stay, idle_threshold, dash_frames;
+	float idle_start, idle_stay, idle_threshold, dash_frames,
+	    preview_gap_frames;
 	uint16_t survival_age[5];
 	uint8_t duration_generation[5];
 	uint8_t duration_ready_generation[5][MD_WFST_AGES / 32 + 1];

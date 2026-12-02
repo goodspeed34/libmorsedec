@@ -287,7 +287,9 @@ An undecodable run may produce an asterisk.
 .B enum morsedec_word_type word_type
 Word interpretation label: MORSEDEC_WORD_GENERIC, MORSEDEC_WORD_DICTIONARY,
 MORSEDEC_WORD_REPORT, MORSEDEC_WORD_PROSIGN, MORSEDEC_WORD_QRL,
-or MORSEDEC_WORD_CALLSIGN.
+MORSEDEC_WORD_CALLSIGN, or MORSEDEC_WORD_PROVISIONAL.
+The provisional label identifies early live characters that may change or
+disappear as the decoder receives more input.
 Labels may be revised by later observations.
 .TP
 .B uint64_t ordinal
@@ -419,8 +421,8 @@ until the next mutating call on its handle.
 Copy it before processing, flush, reset, selection changes or deletion.
 Keep the handle serialized across size-query/copy or enumeration operations.
 .PP
-To retain a transcript, key observations by channel ID and ordinal and apply
-later record revisions.
+To retain a transcript, skip MORSEDEC_WORD_PROVISIONAL records.
+Key the remaining records by channel ID and ordinal and apply later revisions.
 Blindly appending every text snapshot duplicates output and loses revisions.
 After a reset, start a fresh stream archive; do not compare ordinals from
 unrelated channel timebases as if they were one character sequence.

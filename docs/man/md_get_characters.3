@@ -50,8 +50,11 @@ invalidates that channel ID.
 .PP
 Records contain Latin-1 character bytes, word-type labels, source ordinals,
 low-SNR flags and revisable word-boundary metadata. These are snapshots, not a
-queue of newly arrived characters. Preserve an archive keyed by channel ID and
-ordinal, applying revisions rather than blindly appending repeated snapshots.
+queue of newly arrived characters. A live snapshot can end with
+MORSEDEC_WORD_PROVISIONAL records that later snapshots can replace or remove.
+For a persistent archive, skip those records and apply revisions to the
+remaining records by channel ID and ordinal. The snapshot after md_flush()
+contains the finalized output.
 Consume frequently: oldest records are discarded as the bounded buffer fills,
 and retired channel messages are no longer available. See libmorsedec(3) for
 all record fields.

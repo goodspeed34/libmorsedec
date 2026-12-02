@@ -555,6 +555,45 @@ static void md_audio_check(uint32_t rate)
 	md_delete(d);
 }
 
+static void md_live_latency_check(uint32_t rate, size_t hop, int pinned)
+{
+	struct morsedec_config config;
+	md_config_init(&config);
+	config.sample_rate = rate;
+	config.hop_size = hop;
+	config.max_channels = 1;
+	struct morsedec_decoder *d = md_new_with_threads(&config, 1);
+	assert(d && (!pinned || md_pin_frequency(d, 700)));
+
+	uint64_t position = 0;
+	size_t dot = rate / 20; /* 24 WPM */
+	size_t deadline = rate / 2;
+	const struct morsedec_character *chars;
+	size_t count;
+	md_audio_feed(d, &position, 2 * dot, 0);
+	md_audio_feed(d, &position, 3 * dot, 1); /* T */
+	md_audio_feed(d, &position, 3 * dot, 0);
+	md_audio_feed(d, &position, dot, 1); /* E */
+	md_audio_feed(d, &position, deadline - 4 * dot, 0);
+	assert(md_get_characters(d, 0, &chars, &count));
+	assert(count && chars[0].character == 'T');
+	assert(chars[0].word_type == MORSEDEC_WORD_PROVISIONAL);
+	md_audio_feed(d, &position, 4 * dot, 0);
+	assert(md_get_characters(d, 0, &chars, &count));
+	assert(count == 2 && chars[1].character == 'E');
+	struct morsedec_channel channel;
+	assert(md_get_channel(d, 0, &channel) &&
+	       channel.character_count == count);
+	assert(md_flush(d));
+	md_text_check(d, "TE");
+	assert(md_get_characters(d, 0, &chars, &count) && count == 2);
+	assert(chars[0].word_type != MORSEDEC_WORD_PROVISIONAL &&
+	       chars[1].word_type != MORSEDEC_WORD_PROVISIONAL);
+	assert(md_reset(d) && md_get_characters(d, 0, &chars, &count) &&
+	       !count);
+	md_delete(d);
+}
+
 static void md_ham_qso_check(void)
 {
 	struct morsedec_decoder *d = md_direct(8000, 85);
@@ -693,6 +732,10 @@ int main(void)
 	md_pressure_check();
 	md_duration_check();
 	md_stream_check();
+	for (int pinned = 0; pinned <= 1; pinned++) {
+		md_live_latency_check(8000, 40, pinned);
+		md_live_latency_check(48000, 960, pinned);
+	}
 	md_ham_qso_check();
 	md_public_lifecycle_check();
 	md_audio_check(8000);

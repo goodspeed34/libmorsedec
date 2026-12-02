@@ -104,8 +104,7 @@ int md_cli_report(morsedec_decoder_t *d, const struct morsedec_geometry *g,
 			     fabs(c.frequency - md_get_frequency(d)) >
 				 g->bin_spacing / 2))
 			continue;
-		if (!md_get_text(d, c.id, text, sizeof(text), &needed) ||
-		    !text[0])
+		if (!md_get_text(d, c.id, text, sizeof(text), &needed))
 			continue;
 		for (size_t j = 0; j < capacity; j++)
 			if (seen[j].id == c.id) {
@@ -113,6 +112,8 @@ int md_cli_report(morsedec_decoder_t *d, const struct morsedec_geometry *g,
 				break;
 			}
 		if (slot == capacity) {
+			if (!text[0])
+				continue;
 			/* Reuse slots whose channel has retired. */
 			for (size_t j = 0; j < capacity; j++) {
 				int active = 0;

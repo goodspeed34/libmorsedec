@@ -117,7 +117,7 @@ void md_channel_init(struct morsedec_decoder *d, struct md_channel *c, int bin)
 	c->seg.step = 0;
 	md_segment_init(d, c);
 	md_word_reset(d, &c->word);
-	c->message.count = 0;
+	c->message.count = c->preview.count = 0;
 }
 
 static inline float *md_signal_history(struct md_channel *c, unsigned int delay)
@@ -167,8 +167,8 @@ static void md_signal_state_step(const struct morsedec_decoder *d,
 static void md_signal_idle_step(const struct morsedec_decoder *d,
 				struct md_channel *c, const float *s,
 				float *current, uint64_t frame, int delay_12,
-				int delay_13, int delay_14, int delay_23,
-				int delay_36)
+				int delay_13, int delay_14, int threshold_delay,
+				int key_delay)
 {
 	/* Known-zero spectra settle all feature and extrema windows. Carry
 	 * their stable values forward, but keep updating filters, confidence
@@ -205,18 +205,18 @@ static void md_signal_idle_step(const struct morsedec_decoder *d,
 					     0) +
 				  0.8f);
 	v = md_max(md_extreme(&c->thr_min, input, 0),
-		   md_signal_history(c, (unsigned int)delay_23)[4]);
+		   md_signal_history(c, (unsigned int)threshold_delay)[4]);
 	current[6] = v;
 	input =
-	    md_max(0.3f, md_signal_history(c, (unsigned int)delay_36)[1]) - v;
+	    md_max(0.3f, md_signal_history(c, (unsigned int)key_delay)[1]) - v;
 	input = input > 5 ? 0.9999f : input < -5 ? -0.9999f : tanhf(input);
 	c->probability = c->carrier ? 0.5f * input + 0.5f : 0.003f;
 	{
 		float contrast =
-		    md_signal_history(c, (unsigned int)delay_36)[3];
+		    md_signal_history(c, (unsigned int)key_delay)[3];
 		float fast = md_clamp((c->stats.speed - 28) / 6, 0, 1);
 		contrast +=
-		    fast * (md_signal_history(c, (unsigned int)delay_36)[5] -
+		    fast * (md_signal_history(c, (unsigned int)key_delay)[5] -
 			    contrast);
 		float confidence =
 		    0.5f * tanhf(2 * (contrast - logf(8))) + 0.5f;
@@ -225,7 +225,8 @@ static void md_signal_idle_step(const struct morsedec_decoder *d,
 	}
 	if (c->probability > 0.8f) {
 		int n = c->mean_length;
-		float delayed = md_signal_history(c, (unsigned int)delay_36)[0];
+		float delayed =
+		    md_signal_history(c, (unsigned int)key_delay)[0];
 		c->square = (c->square * n + delayed * delayed) / (n + 1);
 		if (n < md_frames(d, 2048))
 			c->mean_length++;
@@ -233,6 +234,7 @@ static void md_signal_idle_step(const struct morsedec_decoder *d,
 	uint64_t previous_decode = c->decode_frame;
 	c->seg.step = frame;
 	md_segment_step(d, c, c->envelope < 1.3f, c->probability, 0);
+	md_wfst_preview(d, c);
 	md_signal_state_step(d, c, previous_decode);
 }
 
@@ -246,8 +248,8 @@ void md_signal_frame(const struct morsedec_decoder *d, struct md_channel *c,
 	int found = 0, offset = 0;
 	int delay_1 = md_frames(d, 1), delay_2 = md_frames(d, 2);
 	int delay_12 = md_frames(d, 12), delay_13 = md_frames(d, 13);
-	int delay_14 = md_frames(d, 14), delay_23 = md_frames(d, 23);
-	int delay_36 = md_frames(d, 36);
+	int delay_14 = md_frames(d, 14), threshold_delay = md_frames(d, 10);
+	int key_delay = md_frames(d, 23);
 	if (silent) {
 		if (c->silent_run < (unsigned int)d->silent_channel_limit)
 			c->silent_run++;
@@ -260,7 +262,7 @@ void md_signal_frame(const struct morsedec_decoder *d, struct md_channel *c,
 	current = md_signal_history(c, 0);
 	if (silent && md_signal_idle_ready(d, c)) {
 		md_signal_idle_step(d, c, s, current, frame, delay_12, delay_13,
-				    delay_14, delay_23, delay_36);
+				    delay_14, threshold_delay, key_delay);
 		return;
 	}
 
@@ -338,22 +340,22 @@ void md_signal_frame(const struct morsedec_decoder *d, struct md_channel *c,
 				      0) +
 			   0.8f);
 	v = md_max(md_extreme(&c->thr_min, input, 0),
-		   md_signal_history(c, delay_23)[4]);
+		   md_signal_history(c, threshold_delay)[4]);
 	current[6] = v;
-	input = md_max(0.3f, md_signal_history(c, delay_36)[1]) - v;
+	input = md_max(0.3f, md_signal_history(c, key_delay)[1]) - v;
 	input = input > 5 ? 0.9999f : input < -5 ? -0.9999f : tanhf(input);
 	c->probability = c->carrier ? 0.5f * input + 0.5f : 0.003f;
 	{
 		/* Use the same delayed time as the keying observation. A high
 		 * amplitude alone is insufficient evidence of a tonal mark. */
-		float contrast = md_signal_history(c, delay_36)[3];
+		float contrast = md_signal_history(c, key_delay)[3];
 		/* Short marks extend into the inner shoulders. Infer their
 		 * width from the full timing model, so hand-keyed dots alone do
 		 * not weaken noise rejection. Apply the latest estimate to both
 		 * observations at the same delayed time. */
 		float fast = md_clamp((c->stats.speed - 28) / 6, 0, 1);
 		contrast +=
-		    fast * (md_signal_history(c, delay_36)[5] - contrast);
+		    fast * (md_signal_history(c, key_delay)[5] - contrast);
 		float confidence =
 		    0.5f * tanhf(2 * (contrast - logf(8))) + 0.5f;
 		c->probability =
@@ -361,7 +363,7 @@ void md_signal_frame(const struct morsedec_decoder *d, struct md_channel *c,
 	}
 	if (c->probability > 0.8f) {
 		int n = c->mean_length;
-		float delayed = md_signal_history(c, delay_36)[0];
+		float delayed = md_signal_history(c, key_delay)[0];
 		c->square = (c->square * n + delayed * delayed) / (n + 1);
 		if (n < md_frames(d, 2048))
 			c->mean_length++;
@@ -374,5 +376,6 @@ void md_signal_frame(const struct morsedec_decoder *d, struct md_channel *c,
 			old_carrier && !c->carrier);
 	if (c->stats.learning && c->quiet == md_frames(d, 75))
 		md_stats_commit(d, c, NULL, 0, 1);
+	md_wfst_preview(d, c);
 	md_signal_state_step(d, c, previous_decode);
 }

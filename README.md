@@ -15,6 +15,7 @@ and approximately 10.625 ms hop. The analysis band, FFT length, hop and channel
 capacity are configurable too. There is no 8 kHz input requirement or internal
 resampling to 8 kHz. See [decoder design and architecture](docs/design.md)
 for module responsibilities, signal processing, timing, and implementation tradeoffs.
+See the [0.3.0 release notes](RELEASE_NOTES.md) for changes and migration steps.
 
 ## Build
 
@@ -110,8 +111,9 @@ from the file. Stereo/multichannel input is averaged unless `-c` selects
 one channel. Raw PCM is explicitly little endian; both `s16` and `f32` work.
 `-h` lists the options.
 
-Each output row is a **complete channel message snapshot**, which may revise
-an earlier row. JSON Lines includes channel ID, stream time in seconds,
+Each output row is a **complete channel message snapshot**. Provisional
+characters can change or disappear, so replace the previous text for the
+same channel ID. JSON Lines includes channel ID, stream time in seconds,
 frequency, estimated SNR, WPM and text. CSV traces record frame, channel, keying
 probability, strength, SNR, speed and state. Drain timestamps include synthetic
 silence at EOF. Snapshots are bounded to 500 character records per channel.
@@ -186,6 +188,10 @@ serialization, including queries, and processing completes all work before retur
 Version 0.3.0 changes all public floating-point fields, parameters, and return
 values to `float` and uses shared-library ABI 2. Rebuild consumers and change
 FFI bindings from binary64 to binary32. The FFT frontend links `fftw3f`.
+
+Live snapshots can include characters marked `MORSEDEC_WORD_PROVISIONAL`.
+Skip those records when archiving a transcript with `md_get_characters()`
+and collect finalized text after `md_flush()`.
 
 Version 0.2.0 renames every public function from `morsedec_*` to `md_*`.
 Update call sites and dynamic symbol lookups, then rebuild consumers against

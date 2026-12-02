@@ -393,6 +393,7 @@ static void spectrum_case(size_t threads)
 	md_delete(b);
 }
 
+#ifdef MD_PARALLEL
 static void auto_scale_case(size_t channel_count)
 {
 	struct morsedec_config config;
@@ -438,6 +439,7 @@ static void auto_scale_case(size_t channel_count)
 	md_delete(serial);
 	md_delete(automatic);
 }
+#endif
 
 static void audio_case(size_t threads, uint32_t rate, int iq)
 {

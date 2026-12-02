@@ -267,10 +267,12 @@ For each input frame, `md_band_frame()`:
 6. Selects the current channel and sorts enumeration by frequency.
 
 Peakiness compares smoothed power with the larger shoulder power five bins to
-either side. After history warmup, local maxima above 3.5 become candidates.
-Existing tracks suppress candidates within two bins. Periodic merging handles
-tracks within three bins, preferring pins/current selection, then carrier
-presence and retained message length.
+either side. After eight nominal ticks of startup, local maxima above 7.5
+become candidates. Once the 200-tick history fills, the threshold drops to 3.5.
+A new channel replays the retained history. Existing tracks suppress candidates
+within two bins. Periodic merging handles tracks within three bins, preferring
+pins and selected decoding tracks, then carrier presence and retained message
+length.
 
 The shared noise estimate is the upper median of up to 40 central retained bins,
 refreshed every `frames(32)` frames. It assumes that this band region provides
@@ -300,9 +302,11 @@ filter, recomputes confidence and calls the WFST for each tick; it skips the
 repeated shape, logarithm and square-root calculations.
 
 Additional extrema and averaging filters build an adaptive keying threshold.
-Prominence delayed by 36 nominal ticks, about 382.5 ms, is compared with that
+Prominence delayed by 23 nominal ticks, about 244 ms, is compared with that
 threshold and mapped through `tanh` to a preliminary key probability. Without
-carrier, the preliminary probability is 0.003.
+carrier, the preliminary probability is 0.003. The short-term threshold tap
+uses a delay of 10 nominal ticks, preserving 13 ticks of lookahead relative
+to the key observation.
 
 A tonal-confidence gate caps this probability using delayed center-to-shoulder
 log-power contrast. Shoulder offsets blend from 4–8 bins to 6–10 bins as the
@@ -325,7 +329,9 @@ Internal channel states represent acquisition, decoding, sustained-carrier
 waiting and retirement. Training, pinning, carrier changes and inactivity drive
 transitions. Automatic selection considers decoding channels with recent output
 activity and switches only when another eligible channel has more than four
-times the current channel's smoothed absolute power.
+times the current channel's smoothed absolute power. An acquiring channel with
+text can serve as the initial selection. A decoding channel takes precedence
+while that selection is still acquiring.
 
 A pin protects its track from automatic switching and retirement. Pitch tracking
 and other channels continue processing. Retirement makes the old channel ID and
@@ -587,8 +593,9 @@ intervals can still use the initial STA means.
 
 On release, the decoder clears its token/history search, invalidates duration
 tables and replays retained observations using the released model's variance
-floor. Replay enables text events, suppresses duplicate STA training and advances
-the committed-time guard. It does not rerun band analysis or signal extraction.
+floor. Replay enables text commitment, suppresses duplicate STA training and
+advances the committed-time guard. It does not rerun band analysis or signal
+extraction.
 The narrower floor applies even when STA means and variances have not changed.
 
 Replay runs inside the advancing or flushing call and is bounded by ring
@@ -676,6 +683,16 @@ same workspace.
 
 ### Snapshots and host transcripts
 
+Live snapshots can show the best acoustic token's uncommitted character history,
+including during timing acquisition. A pending character can appear after a gap
+of 2.25 estimated intra-character spaces. This uses the same beam as decoding.
+During acquisition, provisional character histories use the existing event
+pool and are reclaimable before acoustic histories under pressure. Replay
+reconstructs character histories from the retained soft observations. Provisional
+records carry the `MORSEDEC_WORD_PROVISIONAL` label and may be replaced or
+removed by a later snapshot. The finalized snapshot after flush contains
+committed characters and their word annotations.
+
 Each channel retains at most 500 character records. Annotated batches can
 overlap older output by ordinal. `message.c` keeps an identical overlapping
 prefix and replaces the remaining suffix; equality includes the byte, word type,
@@ -690,9 +707,10 @@ reset. Query ID zero means the current channel. An absent current channel gives
 an empty snapshot; an unknown nonzero ID fails with `ENOENT`.
 
 Persistent consumers should archive records by handle, channel ID and ordinal,
-apply overlapping revisions, and collect final output after flush. Appending
-every snapshot duplicates text. Retired channels and evicted records are no
-longer queryable. Frequency getters return −1 when no current channel exists;
+skip provisional records, apply overlapping revisions, and collect final output
+after flush. Appending every snapshot duplicates text. Retired channels and
+evicted records are no longer queryable. Frequency getters return −1 when no
+current channel exists;
 state or enumeration disambiguates that sentinel from a valid −1 Hz I/Q offset.
 
 ## Concurrency and resource bounds
@@ -746,7 +764,7 @@ hard real-time deadline guarantee.
 | Joint word hypotheses per lattice node | 8 |
 | Epsilon selectors in the shared word model | 64 |
 | Word annotation window per channel | 26 characters |
-| Message snapshot per channel | 500 records |
+| Committed message and live snapshot per channel | 500 records each |
 | Handle-owned word model | Up to 4,096 nodes and 8,192 edges |
 
 Traceback, selection and reclamation scratch also use fixed channel arrays.
@@ -757,8 +775,8 @@ and traceback scratch are embedded in the channel. No streaming allocation is
 needed. Inactive slots retain their initialization-time allocations. Shared
 topology, frontend storage, worker resources and allocator overhead are outside
 the per-channel state-payload budget. On the current 64-bit build, a channel
-uses 464,152 bytes including its 618 word states and index slots, leaving
-60,136 bytes below the cap. The text identity cache uses 48 KiB of that payload.
+uses about 480 KiB including its 618 word states and index slots. The text
+identity cache uses 48 KiB of that payload.
 
 For `B` retained bins and `R` history frames, spectral history uses `4*B*R`
 bytes. Power, smoothing, ratio, peak and zero-spectrum arrays add approximately

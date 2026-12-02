@@ -45,7 +45,9 @@ Destination is too small; *required includes the NUL byte.
 Copies each character byte and word_end spaces, followed by NUL. The encoding
 is Latin-1, not UTF-8. Prosigns retain their lowercase pair representation;
 undecodable runs may appear as an asterisk. The copied string belongs to the
-caller. It is a full revisable snapshot, not newly decoded text.
+caller. Live snapshots include any provisional characters and can revise or
+remove them in later snapshots. See md_get_characters(3) for per-character
+labels and md_flush(3) for finalization.
 .PP
 Call with buffer=NULL and capacity=0 to query the size. Keep the handle
 serialized across a size query and the corresponding copy, or retry if a later

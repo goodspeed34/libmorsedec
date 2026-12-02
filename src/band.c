@@ -61,9 +61,9 @@ static void merge_channels(struct morsedec_decoder *d)
 		struct md_channel *kill;
 		if (a->state >= 2 || b->state >= 2 || b->bin - a->bin > 3)
 			continue;
-		if (a->pinned || a == d->current)
+		if (a->pinned || (a == d->current && a->state == 1))
 			kill = b;
-		else if (b->pinned || b == d->current)
+		else if (b->pinned || (b == d->current && b->state == 1))
 			kill = a;
 		else if (a->carrier != b->carrier)
 			kill = a->carrier ? b : a;
@@ -135,12 +135,13 @@ static void md_band_smooth(struct morsedec_decoder *d, const float *s)
 	}
 }
 
-static void md_band_find_peaks(unsigned char *peaks, const float *ratio, int n)
+static void md_band_find_peaks(unsigned char *peaks, const float *ratio, int n,
+			       float minimum)
 {
 	int i = 10, next_lane = 0, end = n - 10;
 
 #ifdef MD_BAND_SIMD
-	simde__m128 threshold = simde_mm_set1_ps(3.5f);
+	simde__m128 threshold = simde_mm_set1_ps(minimum);
 	for (; i + 4 <= end; i += 4) {
 		simde__m128 value = simde_mm_loadu_ps(ratio + i);
 		simde__m128 left = simde_mm_loadu_ps(ratio + i - 1);
@@ -173,7 +174,7 @@ static void md_band_find_peaks(unsigned char *peaks, const float *ratio, int n)
 			next_lane = 0;
 			continue;
 		}
-		if (ratio[i] > 3.5f && ratio[i] >= ratio[i - 1] &&
+		if (ratio[i] > minimum && ratio[i] >= ratio[i - 1] &&
 		    ratio[i] >= ratio[i + 1]) {
 			peaks[i - 1] = 0;
 			peaks[i] = 1;
@@ -209,8 +210,14 @@ static void md_band_process(struct morsedec_decoder *d, const float *s,
 		d->band_silent = 0;
 		md_band_smooth(d, s);
 		memset(d->peaks, 0, (size_t)n);
-		if (d->frames > (uint64_t)d->warmup)
-			md_band_find_peaks(d->peaks, d->ratio, n);
+		if (d->frames > (uint64_t)d->warmup) {
+			/* Require stronger peaks until spectral history fills.
+			 */
+			float minimum = d->frames <= (uint64_t)d->history_size
+					    ? 7.5f
+					    : 3.5f;
+			md_band_find_peaks(d->peaks, d->ratio, n, minimum);
+		}
 	}
 	for (size_t i = 0; i < d->count;) {
 		struct md_channel *c = d->order[i];
@@ -316,16 +323,22 @@ void md_band_select(struct morsedec_decoder *d)
 	/* Compare absolute spectral power: differently aged normalization
 	 * floors must not promote a weak noise channel over a real signal. */
 	if (!d->current || !d->current->pinned) {
-		struct md_channel *best = NULL;
+		struct md_channel *best = NULL, *tentative = NULL;
 		for (size_t i = 0; i < d->count; i++) {
 			struct md_channel *c = d->order[i];
 			if (c->state == 1 && c->age < md_frames(d, 140) &&
 			    (!best || c->power > best->power))
 				best = c;
+			if (c->state == 0 &&
+			    (c->preview.count || c->message.count) &&
+			    (!tentative || c->power > tentative->power))
+				tentative = c;
 		}
-		if (best &&
-		    (!d->current || best->power > 4 * d->current->power))
+		if (best && (!d->current || d->current->state == 0 ||
+			     best->power > 4 * d->current->power))
 			d->current = best;
+		else if (tentative && (!d->current || d->current->state == 0))
+			d->current = tentative;
 	}
 }
 

@@ -176,7 +176,7 @@ struct md_channel {
 	struct md_lattice lattice;
 	struct md_lattice_work lattice_work;
 	struct md_word word;
-	struct md_message message;
+	struct md_message message, preview;
 };
 /* Initialization must also account for separately allocated word states,
  * channel index slots and any future rescoring workspace.
@@ -320,6 +320,7 @@ void md_wfst_advance(const struct morsedec_decoder *d, struct md_channel *c,
 		     float p_key, uint64_t current_tick, int low_snr);
 void md_wfst_check_convergence(const struct morsedec_decoder *d,
 			       struct md_channel *c);
+void md_wfst_preview(const struct morsedec_decoder *d, struct md_channel *c);
 void md_wfst_flush(const struct morsedec_decoder *d, struct md_channel *c);
 const char *md_wfst_text(uint16_t label);
 void md_stats_observe(const struct morsedec_decoder *d, struct md_channel *c,

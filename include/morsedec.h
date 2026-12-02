@@ -60,7 +60,8 @@ enum morsedec_word_type {
 	MORSEDEC_WORD_REPORT,
 	MORSEDEC_WORD_PROSIGN,
 	MORSEDEC_WORD_QRL,
-	MORSEDEC_WORD_CALLSIGN
+	MORSEDEC_WORD_CALLSIGN,
+	MORSEDEC_WORD_PROVISIONAL /* Live character subject to revision. */
 };
 
 struct morsedec_config {
@@ -183,12 +184,15 @@ MORSEDEC_API float md_get_frequency(const morsedec_decoder_t *decoder);
 MORSEDEC_API float md_get_snr(const morsedec_decoder_t *decoder);
 MORSEDEC_API float md_get_wpm(const morsedec_decoder_t *decoder);
 /* id=0 selects the current channel. A returned view lasts until the next
- * mutating call. No current channel: empty view. Unknown nonzero id: ENOENT. */
+ * mutating call. Live snapshots can end in MORSEDEC_WORD_PROVISIONAL records,
+ * which can be replaced or removed in later snapshots. No current channel:
+ * empty view. Unknown nonzero id: ENOENT. */
 MORSEDEC_API int md_get_characters(const morsedec_decoder_t *decoder,
 				   uint64_t id,
 				   const struct morsedec_character **characters,
 				   size_t *count);
-/* Copies complete text including spaces; ENOSPC if capacity is insufficient.
+/* Copies the live snapshot, including provisional characters and spaces.
+ * ENOSPC if capacity is insufficient.
  * required includes the NUL terminator; buffer=NULL, capacity=0 queries size.
  */
 MORSEDEC_API int md_get_text(const morsedec_decoder_t *decoder, uint64_t id,
