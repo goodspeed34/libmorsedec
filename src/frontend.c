@@ -22,11 +22,11 @@
 int md_frontend_init(struct morsedec_decoder *d)
 {
 	size_t n = d->geometry.fft_size;
-	double sum = 0;
+	double sum = 0, narrow_sum = 0;
 
 	d->audio = calloc(n, sizeof(*d->audio));
 	d->silent_samples = n;
-	d->window = calloc(n, sizeof(*d->window));
+	d->window = calloc(n, 2 * sizeof(*d->window));
 	if (d->iq) {
 		d->quadrature = calloc(n, sizeof(*d->quadrature));
 		d->fft_iq = fftwf_alloc_complex(n);
@@ -42,15 +42,25 @@ int md_frontend_init(struct morsedec_decoder *d)
 		double a = 2 * MD_PI * 25 * ((double)i - (double)n / 2) /
 			   d->geometry.sample_rate;
 		double sinc = fabs(a) < 1e-12 ? 1 : sin(a) / a;
+		double taper = 0.42 - 0.5 * cos(x) + 0.08 * cos(2 * x);
 
-		d->window[i] = (0.42 - 0.5 * cos(x) + 0.08 * cos(2 * x)) * sinc;
+		d->window[i] = taper * sinc;
 		sum += d->window[i];
+		a *= 21.0 / 25.0;
+		sinc = fabs(a) < 1e-12 ? 1 : sin(a) / a;
+		d->window[n + i] = taper * sinc;
+		narrow_sum += d->window[n + i];
 	}
-	/* Keep the calibrated power scale independent of input sample rate. */
-	for (size_t i = 0; i < n; i++)
-		d->window[i] *= 8000.0 / d->geometry.sample_rate;
-	if (fabs(sum) < 1e-12)
+	if (fabs(sum) < 1e-12 || fabs(narrow_sum) < 1e-12)
 		return md_fail(EINVAL);
+	/* Match centered-tone gain so switching windows preserves the power
+	 * calibration used by the channel and spectral histories. */
+	double narrow_scale =
+	    (8000.0 / d->geometry.sample_rate) * (sum / narrow_sum);
+	for (size_t i = 0; i < n; i++) {
+		d->window[i] *= 8000.0 / d->geometry.sample_rate;
+		d->window[n + i] *= narrow_scale;
+	}
 	if (d->iq)
 		d->plan = fftwf_plan_dft_1d((int)n, d->fft_iq, d->fft_output,
 					    FFTW_FORWARD, FFTW_ESTIMATE);
@@ -130,6 +140,24 @@ static int md_frontend_power(float *restrict power,
 	return nonzero;
 }
 
+static const float *md_frontend_window(const struct morsedec_decoder *d)
+{
+	float strongest = 0;
+
+	/* Keep the wider response until the noise floor is known, or if a
+	 * strong channel can benefit from sharper keying edges. Peakiness
+	 * catches strong signals before the carrier envelope fills. */
+	if (d->noise <= 0)
+		return d->window;
+	for (size_t i = 0; i < d->count; i++) {
+		const struct md_channel *c = d->order[i];
+		if (c->strength >= 2.2f || d->ratio[c->bin] >= 20.f)
+			return d->window;
+		strongest = md_max(strongest, c->strength);
+	}
+	return strongest >= .1f ? d->window + d->geometry.fft_size : d->window;
+}
+
 void md_frontend_frame(struct morsedec_decoder *d)
 {
 	size_t n = d->geometry.fft_size;
@@ -139,17 +167,18 @@ void md_frontend_frame(struct morsedec_decoder *d)
 		return;
 	}
 
+	const float *window = md_frontend_window(d);
 	size_t split = n - d->sample_pos;
 	if (d->iq) {
 		md_window_iq(d->fft_iq, d->audio + d->sample_pos,
-			     d->quadrature + d->sample_pos, d->window, split);
+			     d->quadrature + d->sample_pos, window, split);
 		md_window_iq(d->fft_iq + split, d->audio, d->quadrature,
-			     d->window + split, n - split);
+			     window + split, n - split);
 	} else {
-		md_window_audio(d->fft_input, d->audio + d->sample_pos,
-				d->window, split);
-		md_window_audio(d->fft_input + split, d->audio,
-				d->window + split, n - split);
+		md_window_audio(d->fft_input, d->audio + d->sample_pos, window,
+				split);
+		md_window_audio(d->fft_input + split, d->audio, window + split,
+				n - split);
 	}
 	fftwf_execute(d->plan);
 	/* A complex exponential has twice the FFT amplitude of a real

@@ -180,6 +180,30 @@ static inline float md_signal_amplitude_probability(float envelope,
 	return .003f;
 }
 
+static inline float md_signal_key_probability(const struct morsedec_decoder *d,
+					      struct md_channel *c,
+					      unsigned int delay,
+					      float threshold)
+{
+	const float *key = md_signal_history(c, delay);
+	/* Only use amplitude alone on a tracked, weak tone. Peak strength
+	 * rejects transient noise. Smoothed power keeps strong marks on the
+	 * contrast-based path even while the carrier envelope is building. */
+	if (c->strength >= .95f && c->strength < 2.6f && c->envelope >= .55f &&
+	    d->ratio[c->bin] >= 3.f && c->power < 16.f * c->floor)
+		return md_clamp(.5f + .5f * tanhf(1.6f * (key[0] - 2.f)),
+				.00005f, .99995f);
+
+	/* At faster speeds, short marks reach into the inner shoulders.
+	 * Blend toward the outer shoulders using the learned speed. */
+	float fast = md_clamp((c->stats.speed - 28) / 6, 0, 1);
+	float contrast = key[3] + fast * (key[5] - key[3]);
+	float confidence = .5f * tanhf(2 * (contrast - logf(8))) + .5f;
+	float probability =
+	    md_signal_amplitude_probability(c->envelope, key[1], threshold);
+	return md_max(.00005f, md_min(probability, confidence));
+}
+
 static void md_signal_idle_step(const struct morsedec_decoder *d,
 				struct md_channel *c, const float *s,
 				float *current, uint64_t frame, int delay_12,
@@ -223,20 +247,7 @@ static void md_signal_idle_step(const struct morsedec_decoder *d,
 	v = md_max(md_extreme(&c->thr_min, input, 0),
 		   md_signal_history(c, (unsigned int)threshold_delay)[4]);
 	current[6] = v;
-	c->probability = md_signal_amplitude_probability(
-	    c->envelope, md_signal_history(c, (unsigned int)key_delay)[1], v);
-	{
-		float contrast =
-		    md_signal_history(c, (unsigned int)key_delay)[3];
-		float fast = md_clamp((c->stats.speed - 28) / 6, 0, 1);
-		contrast +=
-		    fast * (md_signal_history(c, (unsigned int)key_delay)[5] -
-			    contrast);
-		float confidence =
-		    0.5f * tanhf(2 * (contrast - logf(8))) + 0.5f;
-		c->probability =
-		    md_max(0.00005f, md_min(c->probability, confidence));
-	}
+	c->probability = md_signal_key_probability(d, c, key_delay, v);
 	if (c->probability > 0.8f) {
 		int n = c->mean_length;
 		float delayed =
@@ -255,7 +266,7 @@ static void md_signal_idle_step(const struct morsedec_decoder *d,
 void md_signal_frame(const struct morsedec_decoder *d, struct md_channel *c,
 		     const float *s, uint64_t frame, int silent)
 {
-	float shape[21], shoulder = 0, outer = 0;
+	float shape[21], shoulder, outer;
 	float mx, mn, amp, prom, sample, v, input;
 	float *current;
 	int old_carrier = c->carrier;
@@ -309,16 +320,17 @@ void md_signal_frame(const struct morsedec_decoder *d, struct md_channel *c,
 		c->floor = d->noise;
 	if (c->floor < 1e-20f)
 		c->floor = s[c->bin];
+	float inverse_floor = 1.f / (c->floor + 1e-12f);
 	for (int i = 0; i < 21; i++)
-		shape[i] = s[c->bin + i - 10] / (c->floor + 1e-12f);
-	for (int i = 4; i <= 10; i++) {
-		float power = logf(shape[10 - i] * shape[10 + i] + 1e-12f);
-
-		if (i <= 8)
-			shoulder += power;
-		if (i >= 6)
-			outer += power;
-	}
+		shape[i] = s[c->bin + i - 10] * inverse_floor;
+	/* Combine five pair powers before taking each log. A binary64 product
+	 * covers the full range of five finite binary32 factors. */
+	double pair[7];
+	for (int i = 4; i <= 10; i++)
+		pair[i - 4] = shape[10 - i] * shape[10 + i] + 1e-12f;
+	double middle = pair[2] * pair[3] * pair[4];
+	shoulder = (float)log(pair[0] * pair[1] * middle);
+	outer = (float)log(middle * pair[5] * pair[6]);
 	amp = sqrtf(shape[10]);
 	prom = md_max(0, amp - expf(shoulder / 16));
 	/* Bound threshold adaptation on nearly noiseless signals. Otherwise
@@ -330,8 +342,9 @@ void md_signal_frame(const struct morsedec_decoder *d, struct md_channel *c,
 	current[0] = amp;
 	current[1] = prom;
 	/* Dimensionless log power contrast against ten shoulder bins. */
-	current[3] = logf(shape[10] + 1e-12f) - shoulder / 10;
-	current[5] = logf(shape[10] + 1e-12f) - outer / 10;
+	float center_log = logf(shape[10] + 1e-12f);
+	current[3] = center_log - shoulder / 10;
+	current[5] = center_log - outer / 10;
 	sample = md_min(md_signal_history(c, delay_1)[1],
 			md_max(md_signal_history(c, delay_2)[1], prom));
 	current[2] = sample;
@@ -356,24 +369,7 @@ void md_signal_frame(const struct morsedec_decoder *d, struct md_channel *c,
 	v = md_max(md_extreme(&c->thr_min, input, 0),
 		   md_signal_history(c, threshold_delay)[4]);
 	current[6] = v;
-	c->probability = md_signal_amplitude_probability(
-	    c->envelope, md_signal_history(c, key_delay)[1], v);
-	{
-		/* Use the same delayed time as the keying observation. A high
-		 * amplitude alone is insufficient evidence of a tonal mark. */
-		float contrast = md_signal_history(c, key_delay)[3];
-		/* Short marks extend into the inner shoulders. Infer their
-		 * width from the full timing model, so hand-keyed dots alone do
-		 * not weaken noise rejection. Apply the latest estimate to both
-		 * observations at the same delayed time. */
-		float fast = md_clamp((c->stats.speed - 28) / 6, 0, 1);
-		contrast +=
-		    fast * (md_signal_history(c, key_delay)[5] - contrast);
-		float confidence =
-		    0.5f * tanhf(2 * (contrast - logf(8))) + 0.5f;
-		c->probability =
-		    md_max(0.00005f, md_min(c->probability, confidence));
-	}
+	c->probability = md_signal_key_probability(d, c, key_delay, v);
 	if (c->probability > 0.8f) {
 		int n = c->mean_length;
 		float delayed = md_signal_history(c, key_delay)[0];

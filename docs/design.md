@@ -148,7 +148,7 @@ The frontend applies a three-term cosine window multiplied by a centered sinc,
 then executes an unnormalized FFT:
 
 ```text
-a = 2*pi*25*(i - N/2) / fs
+a = 2*pi*cutoff*(i - N/2) / fs
 sinc(a) = sin(a)/a, with sinc(0) = 1
 w[i] = (0.42 - 0.5*cos(2*pi*i/N) + 0.08*cos(4*pi*i/N))
        * sinc(a) * (8000/fs)
@@ -156,6 +156,12 @@ w[i] = (0.42 - 0.5*cos(2*pi*i/N) + 0.08*cos(4*pi*i/N))
 real_audio_power = 0.001   * |FFT(w * audio)|^2
 complex_iq_power = 0.00025 * |FFT(w * (I+jQ))|^2
 ```
+
+The sinc cutoff is normally 25 Hz. The frontend uses 21 Hz once the noise floor
+is known and the strongest channel's peak-held envelope is between 0.1
+(inclusive) and 2.2, with no channel reaching a spectral peakiness of 20.
+This reduces noise bandwidth during weak-signal acquisition. Both windows
+have the same gain for a centered tone and share the FFT plan and hop cadence.
 
 The sample-rate factor preserves the calibrated power scale. The complex
 coefficient compensates for the FFT amplitude difference between a complex
@@ -321,6 +327,11 @@ p_key = max(0.00005, min(preliminary_probability, confidence))
 
 High broadband amplitude alone is insufficient evidence for a mark. The current
 envelope, delayed features and latest timing estimate all affect the result.
+For a tracked weak tone with sustained strength and a distinct spectral peak,
+the extractor scores delayed center-bin amplitude relative to the channel noise
+floor. This keeps weak marks from being suppressed by the envelope cutoff or
+the shoulder contrast cap. The scoring path uses the same delayed frame as
+the normal path.
 The extractor forwards `p_key`, the source frame and an envelope-based low-SNR
 flag to WFST. Carrier drop requests another convergence check; it is not EOF.
 
