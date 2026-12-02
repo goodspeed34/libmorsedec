@@ -1,5 +1,18 @@
 # libmorsedec release notes
 
+## 0.3.2
+
+- Reduce FFT noise bandwidth adaptively for weak signals, and use calibrated
+  center-bin evidence when a coherent weak tone is tracked.
+- On a synthetic Gaussian-noise sweep, mean character error at 25 WPM and
+  −10 dB was 18.7% across 12 recordings. Eight of twelve recordings had at most
+  20% character error. The sweep uses three messages and four seeds; see the
+  [full sweep report](docs/benchmarks/wfst-weak-snr-0.3.2.md).
+- The adaptive decoder used 0.3–0.8% more CPU on four ordinary workloads and
+  11–18% less on two −10 dB workloads in paired measurements.
+
+The public API and shared-library ABI 2 are compatible with 0.3.1.
+
 ## 0.3.1
 
 - Preserve short tonal marks while the carrier detector is locking on. Use

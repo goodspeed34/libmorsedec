@@ -1,4 +1,4 @@
-project('libmorsedec', 'c', version: '0.3.1', license: 'GPL-3.0-or-later',
+project('libmorsedec', 'c', version: '0.3.2', license: 'GPL-3.0-or-later',
   meson_version: '>=0.63.0', default_options: ['c_std=c11', 'warning_level=3'])
 cc = meson.get_compiler('c')
 fftw = dependency('fftw3f', required: false)

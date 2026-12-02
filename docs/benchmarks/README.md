@@ -1,5 +1,9 @@
 # Archived recording corpus evaluation
 
+The current weak-signal results for v0.3.2 are in the
+[SNR sweep report](wfst-weak-snr-0.3.2.md), with complete case data and paired
+CPU samples archived alongside it.
+
 For the current float API, CER tradeoff, CPU and memory results, see the
 [float refactor measurements](float-refactor.md).
 
