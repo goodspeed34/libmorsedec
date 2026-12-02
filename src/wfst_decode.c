@@ -170,8 +170,10 @@ void md_wfst_prepare_duration(const struct morsedec_decoder *d,
 	w->duration_ready[kind][word] |= bit;
 }
 
-static void md_wfst_clear_text_ids(struct md_wfst_decoder *w)
+static void md_wfst_clear_text_caches(struct md_wfst_decoder *w)
 {
+	/* Rerooting and recycling text slots invalidate cached pairs. */
+	memset(w->timing_cache, 0, sizeof(w->timing_cache));
 	if (!w->text_slot_count)
 		return;
 	memset(w->text_ids, 0, sizeof(w->text_ids));
@@ -189,7 +191,7 @@ static void md_wfst_next_key_epoch(struct md_wfst_decoder *w)
 
 static void md_wfst_reset_search_state(struct md_wfst_decoder *w)
 {
-	md_wfst_clear_text_ids(w);
+	md_wfst_clear_text_caches(w);
 	w->tokens[0][0] = (struct md_token){0};
 	w->history[0] = (struct md_wfst_history){0};
 	while (w->bucket_count)
@@ -378,7 +380,7 @@ static void md_wfst_collect(struct md_wfst_decoder *w, const uint32_t depth[2])
 	}
 	w->history_high = high;
 	if (text_changed) {
-		md_wfst_clear_text_ids(w);
+		md_wfst_clear_text_caches(w);
 		w->reuse_lattice = 0;
 	}
 }
@@ -889,7 +891,34 @@ static int md_wfst_narrow_marks(const struct md_channel *c, int low)
 
 static int md_wfst_near(uint64_t a, uint64_t b, uint64_t tolerance);
 
-static int md_wfst_same_timing(const struct md_wfst_decoder *w,
+static inline int md_wfst_event_near(const struct md_wfst_event *a,
+				     const struct md_wfst_event *b,
+				     uint64_t tolerance)
+{
+	return md_wfst_near(a->start, b->start, tolerance) &&
+	       md_wfst_near(a->ordinal, b->ordinal, tolerance) &&
+	       md_wfst_near((uint64_t)a->duration, (uint64_t)b->duration,
+			    tolerance);
+}
+
+static int md_wfst_same_history(const struct md_wfst_decoder *w, uint16_t ha,
+				uint16_t hb, uint64_t tolerance)
+{
+	for (int i = 0; i < MD_WFST_HISTORY; i++) {
+		if (ha == hb)
+			return 1;
+		if (!ha || !hb)
+			return 0;
+		if (!md_wfst_event_near(&w->history[ha].event,
+					&w->history[hb].event, tolerance))
+			return 0;
+		ha = w->history[ha].parent;
+		hb = w->history[hb].parent;
+	}
+	return 0;
+}
+
+static int md_wfst_same_timing(struct md_wfst_decoder *w,
 			       const struct md_token *a,
 			       const struct md_token *b, uint64_t tolerance)
 {
@@ -897,22 +926,31 @@ static int md_wfst_same_timing(const struct md_wfst_decoder *w,
 	    !md_wfst_near(a->mark_tick, b->mark_tick, tolerance))
 		return 0;
 	uint16_t ha = a->history[1], hb = b->history[1];
-	for (int i = 0; i < MD_WFST_HISTORY; i++) {
-		if (ha == hb)
-			return 1;
-		if (!ha || !hb)
-			return 0;
-		const struct md_wfst_event *ea = &w->history[ha].event,
-					   *eb = &w->history[hb].event;
-		if (!md_wfst_near(ea->start, eb->start, tolerance) ||
-		    !md_wfst_near(ea->ordinal, eb->ordinal, tolerance) ||
-		    !md_wfst_near((uint64_t)ea->duration,
-				  (uint64_t)eb->duration, tolerance))
-			return 0;
-		ha = w->history[ha].parent;
-		hb = w->history[hb].parent;
-	}
-	return 0;
+	if (ha == hb || !ha || !hb)
+		return ha == hb;
+	/* Most comparisons end at the first event. Cache only the remaining
+	 * immutable suffix, which can recur across tokens and frames. */
+	if (!md_wfst_event_near(&w->history[ha].event, &w->history[hb].event,
+				tolerance))
+		return 0;
+	ha = w->history[ha].parent;
+	hb = w->history[hb].parent;
+	if (ha == hb || !ha || !hb)
+		return ha == hb;
+
+	/* The merge tolerance is one nominal tick at 5–20 ms hops, so
+	 * its rounded frame count fits in two bits. */
+	uint32_t pair =
+	    ha < hb ? ha * MD_WFST_HISTORY + hb : hb * MD_WFST_HISTORY + ha;
+	uint32_t key = 4u * pair + (uint32_t)tolerance;
+	uint32_t hash = key * UINT32_C(2654435761);
+	uint32_t slot = ((uint64_t)hash * MD_WFST_TIMING_CACHE) >> 32;
+	uint32_t entry = w->timing_cache[slot];
+	if (entry >> 1 == key)
+		return entry & 1;
+	int same = md_wfst_same_history(w, ha, hb, tolerance);
+	w->timing_cache[slot] = (key << 1) | same;
+	return same;
 }
 
 static void md_wfst_candidate_add(struct md_wfst_decoder *w,

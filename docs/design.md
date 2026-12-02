@@ -485,6 +485,12 @@ bucket and checks both fields to resolve collisions. The identity cache survives
 acoustic-only collection. The graph guarantees distinct outgoing destinations
 from each node, so expansion from a single token bypasses the merge table.
 
+Candidate merging compares the token timestamps and first history event
+directly. Longer comparisons reuse a 256-entry cache keyed by the two history
+suffixes and the merge tolerance in frames. Each entry stores the result of an
+exact timing comparison. The decoder clears the cache when text history is
+rerooted, reclaimed, or reset.
+
 The beam is measured in natural-log score units below the best candidate:
 
 | Destination/evidence | Width |

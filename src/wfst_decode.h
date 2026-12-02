@@ -17,6 +17,7 @@
 #define MD_WFST_BUCKETS 8192
 #define MD_WFST_AGES 2048
 #define MD_WFST_SURVIVAL_CACHE 64
+#define MD_WFST_TIMING_CACHE 256
 #define MD_WFST_DEGREE 4
 #define MD_WFST_CANDIDATES (MD_WFST_BEAM * MD_WFST_DEGREE)
 #define MD_WFST_KEYS 1024
@@ -91,6 +92,7 @@ struct md_wfst_decoder {
 	uint32_t text_keys[MD_WFST_HISTORY];
 	uint16_t text_ids[MD_WFST_HISTORY], text_buckets[MD_WFST_BUCKETS];
 	uint16_t text_slots[MD_WFST_HISTORY];
+	uint32_t timing_cache[MD_WFST_TIMING_CACHE];
 	uint32_t survival_cache_generation[5];
 	uint32_t survival_cache_key[5][MD_WFST_SURVIVAL_CACHE];
 	double survival_cache[5][MD_WFST_SURVIVAL_CACHE];
@@ -126,6 +128,8 @@ _Static_assert(MD_WFST_HISTORY <= UINT16_MAX && MD_WFST_AGES <= UINT16_MAX,
 	       "History indices and token ages must fit uint16_t");
 _Static_assert(MD_WFST_AGES < (1u << 12),
 	       "Duration cache key reserves 12 bits for frame age");
+_Static_assert(MD_WFST_HISTORY <= (1u << 14),
+	       "Timing cache packs two history indices, tolerance and result");
 _Static_assert(MD_WFST_BEAM <= UINT8_MAX,
 	       "Candidate source indices must fit uint8_t");
 _Static_assert(
