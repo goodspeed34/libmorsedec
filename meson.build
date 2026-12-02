@@ -64,13 +64,20 @@ pkg = import('pkgconfig')
 pkg.generate(lib, name: 'libmorsedec', filebase: 'morsedec',
   description: 'Streaming multichannel amateur radio CW decoder',
   extra_cflags: consumer_args, requires_private: 'fftw3f', libraries_private: [math] + thread_deps)
+# The tools link the shared library from the install prefix, which the loader
+# does not search by default (e.g. /usr/local/lib/...), so embed an install
+# RPATH. Without it the installed tools fail with "library not found" until the
+# user runs ldconfig. Meson strips the build RPATH on install and does not add
+# one back automatically.
+install_rpath = join_paths(get_option('prefix'), get_option('libdir'))
 sndfile = dependency('sndfile', required: get_option('tools'))
 if sndfile.found() and not get_option('tools').disabled()
   # tui.c contributes only its no-op stubs here: the file decoder shares the
   # reporter but has no terminal view.
   cli = executable('morsedec-audio',
     ['tools/morsedec-audio.c', 'tools/audio-common.c', 'tools/tui.c'],
-    dependencies: [morsedec_dep, sndfile, math], install: true)
+    dependencies: [morsedec_dep, sndfile, math], install: true,
+    install_rpath: install_rpath)
 endif
 live_cargs = []
 live_deps = [morsedec_dep, math]
@@ -102,9 +109,11 @@ if not get_option('tools').disabled()
     endif
   endif
   live = executable('morsedec-live', ['tools/morsedec-live.c'] + live_sources,
-    dependencies: live_deps, c_args: live_cargs, install: true)
+    dependencies: live_deps, c_args: live_cargs, install: true,
+    install_rpath: install_rpath)
   iqlive = executable('morsedec-iqlive', ['tools/morsedec-iqlive.c'] + live_sources,
-    dependencies: live_deps, c_args: live_cargs, install: true)
+    dependencies: live_deps, c_args: live_cargs, install: true,
+    install_rpath: install_rpath)
 endif
 example = executable('morsedec-example', 'examples/decode.c', dependencies: morsedec_dep)
 formatter = find_program('clang-format', required: false)
