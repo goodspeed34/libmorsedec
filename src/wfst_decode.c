@@ -1,13 +1,18 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "internal.h"
-#include <simde/x86/sse.h>
 #include <assert.h>
+#include <fenv.h>
 #include "wfst_graph.h"
 
 _Static_assert(MD_WFST_GRAPH_DEGREE <= MD_WFST_DEGREE,
 	       "WFST candidate capacity is too small");
 _Static_assert(MD_WFST_GRAPH_NODES <= UINT8_MAX + 1,
 	       "History boundary states must fit uint8_t");
+_Static_assert(MD_WFST_GRAPH_EDGES <= UINT16_MAX,
+	       "Candidate edge indices must fit uint16_t");
+#define MD_WFST_LABEL_BITS 6
+_Static_assert(MD_WFST_GRAPH_SYMBOLS <= 1 << MD_WFST_LABEL_BITS,
+	       "WFST labels must fit the text identity key");
 
 static int32_t md_wfst_duration(uint64_t frames)
 {
@@ -37,6 +42,10 @@ int md_wfst_graph_valid(void)
 					    .duration_class;
 				if (e->input_label != (k < 2 ? k : 2))
 					return 0;
+				for (int prior = 0; prior < j; prior++)
+					if (md_wfst_edges[n->first_edge + prior]
+						.target_node == e->target_node)
+						return 0;
 				if (reachable[i])
 					reachable[e->target_node] = 1;
 			}
@@ -59,10 +68,9 @@ static double md_wfst_duration_variance(const struct md_channel *c, int kind)
 
 /* Log of the normal upper tail, including arguments for which erfc underflows.
  */
-static double md_wfst_log_survival(double duration, double mean,
-				   double variance)
+static double md_wfst_log_survival(double duration, double mean, double sigma)
 {
-	double z = (log(duration) - mean) / sqrt(variance);
+	double z = (log(duration) - mean) / sigma;
 	if (z < 8)
 		return log(0.5 * erfc(z / sqrt(2.0)));
 	double inv = 1 / (z * z);
@@ -71,58 +79,159 @@ static double md_wfst_log_survival(double duration, double mean,
 	return -0.5 * z * z - log(z) - 0.5 * log(2 * MD_PI) + log(series);
 }
 
-static void md_wfst_durations(const struct morsedec_decoder *d,
-			      struct md_channel *c)
+static double md_wfst_survival_at(const struct morsedec_decoder *d,
+				  struct md_wfst_decoder *w,
+				  const struct md_channel *c, int kind,
+				  unsigned int boundary)
+{
+	unsigned int slot = boundary & (MD_WFST_SURVIVAL_CACHE - 1);
+	uint32_t key = (w->survival_cache_generation[kind] << 12) | boundary;
+	if (w->survival_cache_key[kind][slot] == key)
+		return w->survival_cache[kind][slot];
+	double value =
+	    md_wfst_log_survival((boundary + .5) * d->tick_scale,
+				 c->stats.mean[kind], w->duration_sigma[kind]);
+	w->survival_cache_key[kind][slot] = key;
+	w->survival_cache[kind][slot] = value;
+	return value;
+}
+
+void md_wfst_durations(const struct morsedec_decoder *d, struct md_channel *c)
 {
 	struct md_wfst_decoder *w = &c->wfst;
-	memset(w->duration_age, 0, sizeof(w->duration_age));
-	for (int k = 0; k < 5; k++)
-		w->survival[k] =
-		    md_wfst_log_survival(.5 * d->tick_scale, c->stats.mean[k],
-					 md_wfst_duration_variance(c, k));
+	int changed = 0;
+	for (int k = 0; k < 5; k++) {
+		double variance = md_wfst_duration_variance(c, k);
+		if (w->duration_model_valid &&
+		    w->duration_mean[k] == c->stats.mean[k] &&
+		    w->duration_variance[k] == variance)
+			continue;
+		changed = 1;
+		if (!++w->duration_generation[k]) {
+			memset(w->duration_ready_generation[k], 0,
+			       sizeof(w->duration_ready_generation[k]));
+			w->duration_generation[k] = 1;
+		}
+		if (w->survival_cache_generation[k] == (UINT32_MAX >> 12)) {
+			memset(w->survival_cache_key[k], 0,
+			       sizeof(w->survival_cache_key[k]));
+			w->survival_cache_generation[k] = 1;
+		} else {
+			w->survival_cache_generation[k]++;
+		}
+		w->duration_sigma[k] = sqrt(variance);
+		w->survival_age[k] = UINT16_MAX;
+		w->duration_mean[k] = c->stats.mean[k];
+		w->duration_variance[k] = variance;
+	}
+	if (!changed) {
+		c->stats.dirty = 0;
+		return;
+	}
+	w->duration_model_valid = 1;
+	w->dash_frames =
+	    expf(c->stats.mean[MD_WFST_DASH_DURATION]) / d->tick_scale;
 	c->stats.dirty = 0;
 }
 
-/* The model is invalidated once per frame; materialize only ages actually used.
+/* Each duration transition depends only on survival at the two adjacent ages.
+ * A token can retain a large age across a model update.
  */
 void md_wfst_prepare_duration(const struct morsedec_decoder *d,
 			      struct md_channel *c, int kind, unsigned int age)
 {
 	struct md_wfst_decoder *w = &c->wfst;
 	assert(kind >= 0 && kind < 5 && age <= MD_WFST_AGES);
-	while (w->duration_age[kind] < age) {
-		unsigned int a = ++w->duration_age[kind];
-		double next = md_wfst_log_survival(
-		    (a + .5) * d->tick_scale, c->stats.mean[kind],
-		    md_wfst_duration_variance(c, kind));
-		double cont = md_clamp64(next - w->survival[kind], log(1e-6),
-					 log1p(-1e-6));
-		w->continuation[kind][a] = (float)cont;
-		w->termination[kind][a] = (float)log(-expm1(cont));
-		w->survival[kind] = next;
+	if (!age)
+		return;
+	unsigned int word = age / 32;
+	if (w->duration_ready_generation[kind][word] !=
+	    w->duration_generation[kind]) {
+		w->duration_ready_generation[kind][word] =
+		    w->duration_generation[kind];
+		w->duration_ready[kind][word] = 0;
 	}
+	uint32_t bit = UINT32_C(1) << (age % 32);
+	if (w->duration_ready[kind][word] & bit)
+		return;
+	double previous = w->survival_age[kind] == age - 1
+			      ? w->survival[kind]
+			      : md_wfst_survival_at(d, w, c, kind, age - 1);
+	double next = md_wfst_survival_at(d, w, c, kind, age);
+	double cont = md_clamp64(next - previous, log(1e-6), log1p(-1e-6));
+	w->continuation[kind][age] = (float)cont;
+	w->termination[kind][age] = (float)log(-expm1(cont));
+	w->survival[kind] = next;
+	w->survival_age[kind] = (uint16_t)age;
+	w->duration_ready[kind][word] |= bit;
+}
+
+static void md_wfst_clear_text_ids(struct md_wfst_decoder *w)
+{
+	if (!w->text_slot_count)
+		return;
+	memset(w->text_ids, 0, sizeof(w->text_ids));
+	while (w->text_slot_count)
+		w->text_buckets[w->text_slots[--w->text_slot_count]] = 0;
+}
+
+static void md_wfst_next_key_epoch(struct md_wfst_decoder *w)
+{
+	if (!++w->key_epoch) {
+		memset(w->key_epochs, 0, sizeof(w->key_epochs));
+		w->key_epoch = 1;
+	}
+}
+
+static void md_wfst_reset_search_state(struct md_wfst_decoder *w)
+{
+	md_wfst_clear_text_ids(w);
+	w->tokens[0][0] = (struct md_token){0};
+	w->history[0] = (struct md_wfst_history){0};
+	while (w->bucket_count)
+		w->buckets[w->bucket_keys[--w->bucket_count]] = 0;
+	w->bank = w->candidate_count = w->sealed = 0;
+	w->reuse_lattice = 0;
+	w->bucket_count = 0;
+	w->tick = w->history_high = 0;
+	w->count = 1;
+	/* Discard the old pool generation. Fresh slots are initialized by
+	 * intern; collection later adds reclaimed slots to the recycled free
+	 * list.
+	 */
+	w->free_head = 0;
+	w->fresh_head = 1;
+	w->free_count = MD_WFST_HISTORY - 1;
 }
 
 static void md_wfst_reset_search(struct md_wfst_decoder *w)
 {
-	memset(w->tokens, 0, sizeof(w->tokens));
-	memset(w->history, 0, sizeof(w->history));
-	memset(w->buckets, 0, sizeof(w->buckets));
-	w->bank = w->candidate_count = w->sealed = 0;
-	w->bucket_count = 0;
-	memset(w->keys, 0, sizeof(w->keys));
-	w->tick = w->history_high = 0;
-	w->count = 1;
-	w->free_head = 1;
-	w->free_count = MD_WFST_HISTORY - 1;
-	for (uint32_t i = 1; i < MD_WFST_HISTORY - 1; i++)
-		w->history[i].next = i + 1;
+	md_wfst_reset_search_state(w);
 }
 
 void md_wfst_init(const struct morsedec_decoder *d, struct md_channel *c)
 {
 	struct md_wfst_decoder *w = &c->wfst;
-	memset(w, 0, sizeof(*w));
+	/* Search reset clears the live beam and logically resets the history
+	 * pool, hash tables and keys. New history slots are initialized lazily.
+	 * Candidate/rank arrays are scratch and are overwritten before use.
+	 */
+	w->forced_decisions = 0;
+	w->recoveries = 0;
+	w->acoustic_commits = 0;
+	w->text_commits = 0;
+	w->history_peak = 0;
+	w->acquisition_start = 0;
+	w->acquisition_replays = 0;
+	w->acquisition_drops = 0;
+	w->acquisition_head = 0;
+	w->acquisition_count = 0;
+	w->acquisition_active = c->stats.learning;
+	w->replaying = 0;
+	w->logit_valid = 0;
+	memset(w->key_epochs, 0, sizeof(w->key_epochs));
+	w->key_epoch = 0;
+	w->duration_model_valid = 0;
 	c->decode_frame = 0;
 	memset(&c->lattice, 0, sizeof(c->lattice));
 	c->lattice.node_count = 1;
@@ -130,9 +239,11 @@ void md_wfst_init(const struct morsedec_decoder *d, struct md_channel *c)
 		c->lattice.nodes[i].first_edge = MD_LATTICE_NONE;
 	for (int i = 0; i < MD_LATTICE_MAX_EDGES; i++)
 		c->lattice.edges[i].next_edge = MD_LATTICE_NONE;
+	memset(c->lattice_work.history_nodes, 0xff,
+	       sizeof(c->lattice_work.history_nodes));
+	c->lattice_work.history_nodes[0] = 0;
 	c->lattice_work.path_count = 0;
 	md_wfst_reset_search(w);
-	w->acquisition_active = c->stats.learning;
 	w->idle_stay = d->tick_scale * log1pf(-MD_WFST_IDLE_START);
 	w->idle_start = logf(-expm1f(w->idle_stay));
 	float onset = MD_NEG;
@@ -189,11 +300,20 @@ static uint32_t md_wfst_intern(struct md_wfst_decoder *w, uint32_t parent,
 		    w->history[i].state == state &&
 		    md_wfst_event_equal(&w->history[i].event, event))
 			return i;
-	/* advance reserves two entries per survivor before any expansion. */
-	uint32_t id = w->free_head;
-	assert(id && w->free_count);
+	/* Advance reserves two entries per survivor before any expansion. Reuse
+	 * collected slots first, then initialize a fresh slot at the high-water
+	 * cursor.
+	 */
+	assert(w->free_count);
+	uint32_t id;
+	if (w->free_head) {
+		id = w->free_head;
+		w->free_head = w->history[id].next;
+	} else {
+		id = w->fresh_head++;
+		assert(id < MD_WFST_HISTORY);
+	}
 	struct md_wfst_history *h = &w->history[id];
-	w->free_head = h->next;
 	w->free_count--;
 	if (MD_WFST_HISTORY - 1 - w->free_count > w->history_peak)
 		w->history_peak = MD_WFST_HISTORY - 1 - w->free_count;
@@ -201,6 +321,7 @@ static uint32_t md_wfst_intern(struct md_wfst_decoder *w, uint32_t parent,
 		w->history_high = id;
 	h->event = *event;
 	h->state = state;
+	h->marked = 0;
 	h->parent = parent;
 	h->depth = w->history[parent].depth + 1;
 	h->next = w->buckets[bucket];
@@ -214,6 +335,7 @@ static uint32_t md_wfst_intern(struct md_wfst_decoder *w, uint32_t parent,
  */
 static void md_wfst_collect(struct md_wfst_decoder *w, const uint32_t depth[2])
 {
+	int text_changed = depth[1] != 0;
 	for (int i = 0; i < w->count; i++) {
 		for (int domain = 0; domain < 2; domain++) {
 			uint32_t p = w->tokens[w->bank][i].history[domain];
@@ -231,6 +353,7 @@ static void md_wfst_collect(struct md_wfst_decoder *w, const uint32_t depth[2])
 		if (!h->depth)
 			continue;
 		if (!h->marked) {
+			text_changed |= h->event.domain == 1;
 			h->depth = 0;
 			h->next = w->free_head;
 			w->free_head = i;
@@ -250,6 +373,10 @@ static void md_wfst_collect(struct md_wfst_decoder *w, const uint32_t depth[2])
 		}
 	}
 	w->history_high = high;
+	if (text_changed) {
+		md_wfst_clear_text_ids(w);
+		w->reuse_lattice = 0;
+	}
 }
 
 static uint32_t md_wfst_ancestor(const struct md_wfst_decoder *w, uint32_t a,
@@ -276,18 +403,39 @@ const char *md_wfst_text(uint16_t label)
 						      : md_wfst_symbols[1];
 }
 
-static uint32_t md_wfst_text_hash(struct md_wfst_decoder *w, uint16_t head)
+static uint32_t md_wfst_text_key(uint16_t parent, uint16_t label)
+{
+	return ((uint32_t)parent << MD_WFST_LABEL_BITS) | label;
+}
+
+/* Intern label sequences independently of timing and acoustic scores.
+ * A key is the exact pair (parent sequence ID, last label). The history
+ * slot of the first occurrence represents the whole sequence. */
+static void md_wfst_identify_text(struct md_wfst_decoder *w, uint16_t head)
 {
 	int count = 0;
-	for (uint16_t id = head; id && count < MD_WFST_HISTORY;
+
+	for (uint16_t id = head; id && !w->text_ids[id];
 	     id = w->history[id].parent)
 		w->trace[count++] = id;
-	uint32_t hash = 0;
-	while (count)
-		hash =
-		    (hash ^ w->history[w->trace[--count]].event.output_label) *
-		    UINT32_C(16777619);
-	return hash;
+	while (count) {
+		uint16_t id = w->trace[--count];
+		const struct md_wfst_history *h = &w->history[id];
+		uint32_t key = md_wfst_text_key(w->text_ids[h->parent],
+						h->event.output_label);
+		uint32_t hash = key * UINT32_C(2654435761);
+		unsigned int slot =
+		    (uint32_t)(((uint64_t)hash * MD_WFST_BUCKETS) >> 32);
+		while (w->text_buckets[slot] &&
+		       w->text_keys[w->text_buckets[slot]] != key)
+			slot = (slot + 1) & (MD_WFST_BUCKETS - 1);
+		w->text_keys[id] = key;
+		if (!w->text_buckets[slot]) {
+			w->text_buckets[slot] = id;
+			w->text_slots[w->text_slot_count++] = (uint16_t)slot;
+		}
+		w->text_ids[id] = w->text_buckets[slot];
+	}
 }
 
 static void md_wfst_order(struct md_wfst_decoder *w, int bank, int count)
@@ -312,7 +460,8 @@ static uint64_t md_wfst_boundary(const struct md_wfst_history *h)
 /* Recombination points have identical source time, post-label WFST state and
  * depth. Sort them by time before exposing the DAG to the word Viterbi pass.
  */
-static void md_wfst_lattice_sort(struct md_channel *c)
+static void md_wfst_lattice_prepare(const struct morsedec_decoder *d,
+				    struct md_channel *c)
 {
 	struct md_wfst_decoder *w = &c->wfst;
 	struct md_lattice *l = &c->lattice;
@@ -344,26 +493,29 @@ static void md_wfst_lattice_sort(struct md_channel *c)
 	       l->node_count * sizeof(l->nodes[0]));
 	for (int i = 0; i < l->node_count; i++)
 		work->node_history[i] = w->trace[i];
-	for (int i = 0; i < MD_WFST_HISTORY; i++)
-		if (work->history_nodes[i] != MD_LATTICE_NONE)
-			work->history_nodes[i] =
-			    w->selected[work->history_nodes[i]];
-	for (int i = 0; i < l->edge_count; i++)
-		l->edges[i].to_node = w->selected[l->edges[i].to_node];
+	for (int i = 0; i < l->edge_count; i++) {
+		uint16_t id = work->mapped_history[i];
+		struct md_lattice_edge *edge = &l->edges[i];
+		work->history_nodes[id] = w->selected[work->history_nodes[id]];
+		edge->to_node = w->selected[edge->to_node];
+		if (edge->word_space_probability < 0)
+			edge->word_space_probability = md_wfst_word_probability(
+			    d, c, (uint64_t)w->history[id].event.duration);
+	}
 }
 
 /* Retain a DAG of complete text events. Each terminal also carries the
  * score of its unfinished suffix, so different completion times are comparable.
  * Capacity pressure is resolved by the caller before the next frame expands.
  */
-static int md_wfst_lattice_build(const struct morsedec_decoder *d,
-				 struct md_channel *c)
+static int md_wfst_lattice_build(struct md_channel *c)
 {
 	struct md_wfst_decoder *w = &c->wfst;
 	struct md_lattice *l = &c->lattice;
 	struct md_lattice_work *work = &c->lattice_work;
-	memset(work->history_nodes, 0xff, sizeof(work->history_nodes));
-	work->history_nodes[0] = 0;
+	w->reuse_lattice = 0;
+	for (int i = 0; i < l->edge_count; i++)
+		work->history_nodes[work->mapped_history[i]] = MD_LATTICE_NONE;
 	work->node_history[0] = 0;
 	l->node_count = 1;
 	l->edge_count = l->max_depth = 0;
@@ -372,10 +524,15 @@ static int md_wfst_lattice_build(const struct morsedec_decoder *d,
 	for (int i = 0; i < w->count; i++) {
 		const struct md_token *t = &w->tokens[w->bank][i];
 		int count = 0;
-		for (uint16_t id = t->history[1]; id && count < MD_WFST_HISTORY;
-		     id = w->history[id].parent)
+		uint16_t id = t->history[1];
+		/* An already mapped prefix has passed the same depth and
+		 * capacity checks. Walk only the unmapped suffix. */
+		while (work->history_nodes[id] == MD_LATTICE_NONE &&
+		       count < MD_WFST_HISTORY) {
 			w->trace[count++] = id;
-		uint16_t from = 0;
+			id = w->history[id].parent;
+		}
+		uint16_t from = work->history_nodes[id];
 		int complete = 1;
 		float suffix = t->character_score;
 		while (count) {
@@ -429,13 +586,11 @@ static int md_wfst_lattice_build(const struct morsedec_decoder *d,
 				}
 				work->history_nodes[id] = to;
 				uint16_t edge = l->edge_count++;
+				work->mapped_history[edge] = id;
 				l->edges[edge] = (struct md_lattice_edge){
 				    .acoustic_score = e->acoustic_score,
 				    .word_space_probability =
-					e->word_probability < 0
-					    ? md_wfst_word_probability(
-						  d, c, (uint64_t)e->duration)
-					    : e->word_probability,
+					e->word_probability,
 				    .start_frame =
 					e->start ? e->start : e->ordinal,
 				    .end_frame = e->ordinal + 1,
@@ -466,7 +621,6 @@ static int md_wfst_lattice_build(const struct morsedec_decoder *d,
 			node->final_score = suffix;
 		node->flags |= MD_LATTICE_NODE_FINAL;
 	}
-	md_wfst_lattice_sort(c);
 	return overflow;
 }
 
@@ -477,13 +631,31 @@ static void md_wfst_lattice_update(const struct morsedec_decoder *d,
 	if (w->acquisition_active)
 		return;
 	for (int pass = 0; pass < MD_WFST_HISTORY; pass++) {
-		int overflow = md_wfst_lattice_build(d, c);
 		uint32_t common = w->tokens[w->bank][0].history[1];
 		for (int i = 1; i < w->count && common; i++)
 			common = md_wfst_ancestor(
 			    w, common, w->tokens[w->bank][i].history[1]);
-		if (!common && !overflow && !force)
+		/* A subset of a previously bounded projection cannot add
+		 * edges, nodes or depth. Check convergence first, since
+		 * pruning alone can make a prefix common to every token. */
+		if (!common && !force && w->reuse_lattice) {
+			int i = 0;
+			for (; i < w->count; i++) {
+				uint16_t head =
+				    w->tokens[w->bank][i].history[1];
+				if (c->lattice_work.history_nodes[head] ==
+				    MD_LATTICE_NONE)
+					break;
+			}
+			if (i == w->count)
+				return;
+		}
+		int overflow = md_wfst_lattice_build(c);
+		if (!common && !overflow && !force) {
+			w->reuse_lattice = 1;
 			return;
+		}
+		md_wfst_lattice_prepare(d, c);
 		int count = md_word_rescore(
 		    d, c, common || ((overflow || force == 1) && force != 2));
 		if (!count) {
@@ -502,7 +674,7 @@ static void md_wfst_lattice_update(const struct morsedec_decoder *d,
 					}
 					w->count = kept;
 					md_wfst_collect(w, depth);
-					md_wfst_lattice_build(d, c);
+					md_wfst_lattice_build(c);
 				}
 			}
 			return;
@@ -561,11 +733,6 @@ static void md_wfst_lattice_update(const struct morsedec_decoder *d,
 				node)
 				w->history[i].parent = 0;
 		md_wfst_collect(w, depth);
-		for (int i = 0; i < w->count; i++) {
-			struct md_token *t = &w->tokens[w->bank][i];
-			t->text_hash = md_wfst_text_hash(w, t->history[1]);
-			t->text_depth = w->history[t->history[1]].depth;
-		}
 	}
 }
 
@@ -702,19 +869,12 @@ static unsigned int md_wfst_events(const struct md_channel *c,
 /* Threshold uses the local FFT-bin signal/noise power ratio at 0 dB.
  * This estimate is deliberately distinct from a 2,500 Hz benchmark SNR.
  */
-static float md_wfst_beam(const struct md_channel *c, uint16_t node, int low)
+static int md_wfst_narrow_marks(const struct md_channel *c, int low)
 {
-	if (c->wfst.acquisition_active)
-		return MD_WFST_BEAM_NORMAL;
-	if (md_wfst_nodes[node].node_type != MD_WFST_MARK_NODE || low ||
-	    !c->mean_length || !md_finite(c->square) || c->square <= 2)
-		return MD_WFST_BEAM_WIDE;
-	return MD_WFST_BEAM_CLEAR;
+	return !c->wfst.acquisition_active && !low && c->mean_length &&
+	       md_finite(c->square) && c->square > 2;
 }
 
-static int md_wfst_same_text(const struct md_wfst_decoder *w,
-			     const struct md_wfst_candidate *a,
-			     const struct md_wfst_candidate *b);
 static int md_wfst_near(uint64_t a, uint64_t b, uint64_t tolerance);
 
 static int md_wfst_same_timing(const struct md_wfst_decoder *w,
@@ -726,8 +886,10 @@ static int md_wfst_same_timing(const struct md_wfst_decoder *w,
 		return 0;
 	uint16_t ha = a->history[1], hb = b->history[1];
 	for (int i = 0; i < MD_WFST_HISTORY; i++) {
+		if (ha == hb)
+			return 1;
 		if (!ha || !hb)
-			return ha == hb;
+			return 0;
 		const struct md_wfst_event *ea = &w->history[ha].event,
 					   *eb = &w->history[hb].event;
 		if (!md_wfst_near(ea->start, eb->start, tolerance) ||
@@ -746,17 +908,23 @@ static void md_wfst_candidate_add(struct md_wfst_decoder *w,
 				  uint64_t tolerance)
 {
 	const struct md_token *source = &w->tokens[w->bank][candidate->source];
-	uint32_t key = (candidate->current_node_id * 2053u +
-			candidate->frame_age + candidate->text_hash * 97u) &
-		       (MD_WFST_KEYS - 1);
-	for (int probe = 0; probe < MD_WFST_KEYS && w->keys[key]; probe++) {
+	/* Adjacent state IDs and ages often arrive together. Multiply before
+	 * selecting the high bits so these keys do not form probe clusters. */
+	uint32_t key = ((candidate->current_node_id * (MD_WFST_AGES + 1u) +
+			 candidate->frame_age) ^
+			candidate->text_key) *
+		       UINT32_C(2654435761);
+	key = (uint32_t)(((uint64_t)key * MD_WFST_KEYS) >> 32);
+	for (int probe = 0;
+	     probe < MD_WFST_KEYS && w->key_epochs[key] == w->key_epoch;
+	     probe++) {
 		struct md_wfst_candidate *old =
 		    &w->candidates[w->keys[key] - 1];
 		const struct md_token *other = &w->tokens[w->bank][old->source];
 		if (old->current_node_id == candidate->current_node_id &&
 		    old->frame_age == candidate->frame_age &&
 		    (w->acquisition_active ||
-		     (md_wfst_same_text(w, old, candidate) &&
+		     (old->text_key == candidate->text_key &&
 		      md_wfst_same_timing(w, other, source, tolerance)))) {
 			if (candidate->accumulated_score >
 			    old->accumulated_score)
@@ -765,139 +933,328 @@ static void md_wfst_candidate_add(struct md_wfst_decoder *w,
 		}
 		key = (key + 1) & (MD_WFST_KEYS - 1);
 	}
-	assert(!w->keys[key] && w->candidate_count < MD_WFST_CANDIDATES);
-	w->candidate_keys[w->candidate_count] = (uint16_t)key;
+	assert(w->key_epochs[key] != w->key_epoch &&
+	       w->candidate_count < MD_WFST_CANDIDATES);
+	w->key_epochs[key] = w->key_epoch;
 	w->keys[key] = (uint16_t)(w->candidate_count + 1);
 	w->candidates[w->candidate_count++] = *candidate;
 }
 
-static int md_wfst_same_text(const struct md_wfst_decoder *w,
-			     const struct md_wfst_candidate *a,
-			     const struct md_wfst_candidate *b)
-{
-	if (a->text_hash != b->text_hash || a->text_depth != b->text_depth)
-		return 0;
-	uint16_t ha = w->tokens[w->bank][a->source].history[1];
-	uint16_t hb = w->tokens[w->bank][b->source].history[1];
-	uint16_t la =
-	    w->acquisition_active || !w->tokens[w->bank][a->source].mark_tick
-		? 0
-		: md_wfst_edges[a->edge].output_label;
-	uint16_t lb =
-	    w->acquisition_active || !w->tokens[w->bank][b->source].mark_tick
-		? 0
-		: md_wfst_edges[b->edge].output_label;
-	for (int steps = 0; steps <= MD_WFST_HISTORY; steps++) {
-		uint16_t ca = la ? la : w->history[ha].event.output_label;
-		uint16_t cb = lb ? lb : w->history[hb].event.output_label;
-		if (ca != cb)
-			return 0;
-		if (!ca)
-			return 1;
-		if (la)
-			la = 0;
-		else
-			ha = w->history[ha].parent;
-		if (lb)
-			lb = 0;
-		else
-			hb = w->history[hb].parent;
-	}
-	return 0;
-}
-
 static int md_wfst_near(uint64_t a, uint64_t b, uint64_t tolerance)
 {
-	return (a >= b ? a - b : b - a) <= tolerance;
+	uint64_t difference = a - b;
+	return (difference <= tolerance) |
+	       (tolerance && difference >= UINT64_C(0) - tolerance);
 }
 
-/* All candidate scores are finite. Reduce the maximum, then find its first
- * occurrence so ties keep the scalar search's original candidate order.
+/* A single WFST token emits at most MD_WFST_DEGREE candidates. Rank those
+ * directly without allocating the large temporary grouping arrays used by
+ * the multi-token diversity pass. Stable insertion keeps equal-score order.
  */
-static int md_rank_best(const float *values, int n)
+static int md_wfst_rank_single(struct md_channel *c, float best, int narrow)
 {
-	simde__m128 maximum = simde_mm_set1_ps(MD_NEG);
-	float best = MD_NEG, lanes[4];
-	int i = 0;
+	struct md_wfst_decoder *w = &c->wfst;
+	float_t normal = best - (w->acquisition_active ? MD_WFST_BEAM_NORMAL
+						       : MD_WFST_BEAM_WIDE);
+	float_t clear = best - MD_WFST_BEAM_CLEAR;
+	int count = 0;
 
-	for (; i + 4 <= n; i += 4)
-		maximum =
-		    simde_mm_max_ps(maximum, simde_mm_loadu_ps(values + i));
-	simde_mm_storeu_ps(lanes, maximum);
-	for (int lane = 0; lane < 4; lane++)
-		if (lanes[lane] > best)
-			best = lanes[lane];
-	for (; i < n; i++)
-		if (values[i] > best)
-			best = values[i];
-	if (!(best > MD_NEG))
-		return -1;
-
-	simde__m128 target = simde_mm_set1_ps(best);
-	for (i = 0; i + 4 <= n; i += 4) {
-		unsigned int mask = (unsigned int)simde_mm_movemask_ps(
-		    simde_mm_cmpeq_ps(simde_mm_loadu_ps(values + i), target));
-		if (mask)
-			for (int lane = 0; lane < 4; lane++)
-				if (mask & (1u << lane))
-					return i + lane;
+	for (int i = 0; i < w->candidate_count; i++) {
+		const struct md_wfst_candidate *candidate = &w->candidates[i];
+		float_t limit =
+		    narrow && md_wfst_nodes[candidate->current_node_id]
+				      .node_type == MD_WFST_MARK_NODE
+			? clear
+			: normal;
+		float score = candidate->accumulated_score;
+		if (!(score > MD_NEG) || score < limit)
+			continue;
+		int pos = count;
+		while (pos > 0 &&
+		       w->candidates[w->selected[pos - 1]].accumulated_score <
+			   score) {
+			w->selected[pos] = w->selected[pos - 1];
+			pos--;
+		}
+		w->selected[pos] = (uint16_t)i;
+		count++;
 	}
-	for (; i < n; i++)
-		if (values[i] == best)
-			return i;
-	return -1;
+	return count;
+}
+
+static int md_wfst_rank_better(const float *rank_values, uint16_t a, uint16_t b)
+{
+	return rank_values[a] > rank_values[b] ||
+	       (rank_values[a] == rank_values[b] && a < b);
+}
+
+static int md_wfst_rank_worse(const float *rank_values, uint16_t a, uint16_t b)
+{
+	return md_wfst_rank_better(rank_values, b, a);
+}
+
+/* Extract the stable top beam without rescanning every candidate per pick. */
+static int md_wfst_rank_top(struct md_wfst_decoder *w)
+{
+	int count = 0;
+	for (int i = 0; i < w->candidate_count; i++) {
+		if (w->rank_values[i] <= MD_NEG)
+			continue;
+		uint16_t candidate = (uint16_t)i;
+		if (count < MD_WFST_BEAM) {
+			int pos = count++;
+			while (pos) {
+				int parent = (pos - 1) / 2;
+				if (!md_wfst_rank_worse(w->rank_values,
+							candidate,
+							w->selected[parent]))
+					break;
+				w->selected[pos] = w->selected[parent];
+				pos = parent;
+			}
+			w->selected[pos] = candidate;
+		} else if (md_wfst_rank_better(w->rank_values, candidate,
+					       w->selected[0])) {
+			w->selected[0] = candidate;
+			int pos = 0;
+			for (;;) {
+				int child = 2 * pos + 1;
+				if (child >= count)
+					break;
+				if (child + 1 < count &&
+				    md_wfst_rank_worse(w->rank_values,
+						       w->selected[child + 1],
+						       w->selected[child]))
+					child++;
+				if (!md_wfst_rank_worse(w->rank_values,
+							w->selected[child],
+							w->selected[pos]))
+					break;
+				uint16_t swap = w->selected[pos];
+				w->selected[pos] = w->selected[child];
+				w->selected[child] = swap;
+				pos = child;
+			}
+		}
+	}
+	for (int end = count - 1; end > 0; end--) {
+		uint16_t swap = w->selected[0];
+		w->selected[0] = w->selected[end];
+		w->selected[end] = swap;
+		int pos = 0;
+		for (;;) {
+			int child = 2 * pos + 1;
+			if (child >= end)
+				break;
+			if (child + 1 < end &&
+			    md_wfst_rank_worse(w->rank_values,
+					       w->selected[child + 1],
+					       w->selected[child]))
+				child++;
+			if (!md_wfst_rank_worse(w->rank_values,
+						w->selected[child],
+						w->selected[pos]))
+				break;
+			swap = w->selected[pos];
+			w->selected[pos] = w->selected[child];
+			w->selected[child] = swap;
+			pos = child;
+		}
+	}
+	return count;
+}
+
+static int md_wfst_group_better(const float *group_best,
+				const uint16_t *group_best_index, uint16_t a,
+				uint16_t b)
+{
+	return group_best[a] > group_best[b] ||
+	       (group_best[a] == group_best[b] &&
+		group_best_index[a] < group_best_index[b]);
+}
+
+static void md_wfst_group_heap_down(uint16_t *heap, int count, int pos,
+				    const float *group_best,
+				    const uint16_t *group_best_index)
+{
+	for (;;) {
+		int child = 2 * pos + 1;
+		if (child >= count)
+			break;
+		if (child + 1 < count &&
+		    md_wfst_group_better(group_best, group_best_index,
+					 heap[child + 1], heap[child]))
+			child++;
+		if (!md_wfst_group_better(group_best, group_best_index,
+					  heap[child], heap[pos]))
+			break;
+		uint16_t swap = heap[pos];
+		heap[pos] = heap[child];
+		heap[child] = swap;
+		pos = child;
+	}
+}
+
+static void md_wfst_group_heap_up(uint16_t *heap, int pos,
+				  const float *group_best,
+				  const uint16_t *group_best_index)
+{
+	while (pos) {
+		int parent = (pos - 1) / 2;
+		if (!md_wfst_group_better(group_best, group_best_index,
+					  heap[pos], heap[parent]))
+			break;
+		uint16_t swap = heap[pos];
+		heap[pos] = heap[parent];
+		heap[parent] = swap;
+		pos = parent;
+	}
 }
 
 /* Greedy rank pruning preserves the raw acoustic score. Only selection scores
  * pay a diversity cost for nearby duration variants of the same label history.
  */
 static int md_wfst_rank(const struct morsedec_decoder *d, struct md_channel *c,
-			float best, int low)
+			float best, int narrow)
 {
 	struct md_wfst_decoder *w = &c->wfst;
 	uint64_t tolerance = (uint64_t)md_frames(d, 2);
+	int head[MD_WFST_CANDIDATES], next[MD_WFST_CANDIDATES];
+	uint16_t group_heap[MD_WFST_CANDIDATES];
+	uint16_t groups[MD_WFST_CANDIDATES];
+	uint16_t group_map[MD_WFST_KEYS] = {0};
+	uint16_t group_best_index[MD_WFST_CANDIDATES];
+	float group_best[MD_WFST_CANDIDATES];
+	int diversity = !w->acquisition_active && w->count > 1;
+	int group_count = 0, heap_count = 0;
+	float_t normal = best - (w->acquisition_active ? MD_WFST_BEAM_NORMAL
+						       : MD_WFST_BEAM_WIDE);
+	float_t clear = best - MD_WFST_BEAM_CLEAR;
 	/* Beam eligibility is invariant during selection. Keep a contiguous
 	 * score bank and update it alongside every diversity penalty.
 	 */
 	for (int i = 0; i < w->candidate_count; i++) {
 		const struct md_wfst_candidate *t = &w->candidates[i];
-		w->rank_values[i] =
-		    t->accumulated_score <
-			    best - md_wfst_beam(c, t->current_node_id, low)
-			? MD_NEG
-			: t->rank_score;
+		float_t limit =
+		    narrow && md_wfst_nodes[t->current_node_id].node_type ==
+				  MD_WFST_MARK_NODE
+			? clear
+			: normal;
+		w->rank_values[i] = t->accumulated_score < limit
+					? MD_NEG
+					: t->accumulated_score;
+		if (diversity) {
+			uint32_t hash =
+			    (t->text_key ^ (t->current_node_id * 2053u)) *
+			    UINT32_C(2654435761);
+			unsigned int hash_slot =
+			    (unsigned int)(((uint64_t)hash * MD_WFST_KEYS) >>
+					   32);
+			uint16_t group = group_map[hash_slot];
+			if (!group) {
+				group = (uint16_t)(++group_count);
+				group_map[hash_slot] = group;
+				head[group - 1] = -1;
+				group_best[group - 1] = MD_NEG;
+				group_best_index[group - 1] = UINT16_MAX;
+			}
+			groups[i] = group - 1;
+			if (w->rank_values[i] > MD_NEG &&
+			    (w->rank_values[i] > group_best[group - 1] ||
+			     (w->rank_values[i] == group_best[group - 1] &&
+			      i < group_best_index[group - 1]))) {
+				group_best[group - 1] = w->rank_values[i];
+				group_best_index[group - 1] = (uint16_t)i;
+			}
+		}
 	}
+	/* If diversity cannot change membership, extract the stable top beam
+	 * directly. This covers acquisition and frames with no shared groups.
+	 */
+	if (!diversity || group_count == w->candidate_count)
+		return md_wfst_rank_top(w);
+	/* Keep eligible candidates in original order within each bucket.
+	 * Diversity compares destination and text to handle hash collisions. */
+	if (diversity) {
+		for (int i = w->candidate_count - 1; i >= 0; i--) {
+			if (w->rank_values[i] <= MD_NEG)
+				continue;
+			next[i] = head[groups[i]];
+			head[groups[i]] = i;
+		}
+	}
+	for (int group = 0; group < group_count; group++)
+		if (group_best_index[group] != UINT16_MAX)
+			group_heap[heap_count++] = (uint16_t)group;
+	for (int pos = heap_count / 2 - 1; pos >= 0; pos--)
+		md_wfst_group_heap_down(group_heap, heap_count, pos, group_best,
+					group_best_index);
 	int count = 0;
 	for (; count < MD_WFST_BEAM; count++) {
-		int chosen = md_rank_best(w->rank_values, w->candidate_count);
-		if (chosen < 0)
+		if (!heap_count)
 			break;
+		uint16_t group = group_heap[0];
+		int chosen = group_best_index[group];
+		heap_count--;
+		if (heap_count) {
+			group_heap[0] = group_heap[heap_count];
+			md_wfst_group_heap_down(group_heap, heap_count, 0,
+						group_best, group_best_index);
+		}
 		w->selected[count] = (uint16_t)chosen;
 		struct md_wfst_candidate *picked = &w->candidates[chosen];
-		picked->rank_score = MD_NEG;
 		w->rank_values[chosen] = MD_NEG;
-		if (w->acquisition_active)
-			continue;
 		const struct md_token *source =
 		    &w->tokens[w->bank][picked->source];
-		for (int i = 0; i < w->candidate_count; i++) {
-			struct md_wfst_candidate *other = &w->candidates[i];
-			const struct md_token *t =
-			    &w->tokens[w->bank][other->source];
-			if (other->rank_score <= MD_NEG / 2 ||
-			    other->current_node_id != picked->current_node_id ||
-			    !md_wfst_near(other->frame_age, picked->frame_age,
-					  tolerance) ||
-			    !md_wfst_near(t->character_start,
-					  source->character_start, tolerance) ||
-			    !md_wfst_near(t->mark_tick, source->mark_tick,
-					  tolerance))
-				continue;
-			if (md_wfst_same_text(w, picked, other)) {
-				other->rank_score -= MD_WFST_DIVERSITY_COST;
-				if (w->rank_values[i] > MD_NEG / 2)
-					w->rank_values[i] = other->rank_score;
+		uint64_t age_low = picked->frame_age > tolerance
+				       ? picked->frame_age - tolerance
+				       : 0;
+		uint64_t age_high = picked->frame_age + tolerance;
+		uint64_t start_low = source->character_start > tolerance
+					 ? source->character_start - tolerance
+					 : 0;
+		uint64_t start_high =
+		    source->character_start > UINT64_MAX - tolerance
+			? UINT64_MAX
+			: source->character_start + tolerance;
+		uint64_t mark_low = source->mark_tick > tolerance
+					? source->mark_tick - tolerance
+					: 0;
+		uint64_t mark_high = source->mark_tick > UINT64_MAX - tolerance
+					 ? UINT64_MAX
+					 : source->mark_tick + tolerance;
+		group_best[group] = MD_NEG;
+		group_best_index[group] = UINT16_MAX;
+		for (int i = head[group]; i >= 0; i = next[i]) {
+			const struct md_wfst_candidate *other =
+			    &w->candidates[i];
+			if (w->rank_values[i] > MD_NEG / 2 &&
+			    other->current_node_id == picked->current_node_id &&
+			    other->text_key == picked->text_key &&
+			    other->frame_age >= age_low &&
+			    other->frame_age <= age_high) {
+				const struct md_token *t =
+				    &w->tokens[w->bank][other->source];
+				if (t->character_start >= start_low &&
+				    t->character_start <= start_high &&
+				    t->mark_tick >= mark_low &&
+				    t->mark_tick <= mark_high)
+					w->rank_values[i] -=
+					    MD_WFST_DIVERSITY_COST;
 			}
+			if (w->rank_values[i] > MD_NEG &&
+			    (w->rank_values[i] > group_best[group] ||
+			     (w->rank_values[i] == group_best[group] &&
+			      i < group_best_index[group]))) {
+				group_best[group] = w->rank_values[i];
+				group_best_index[group] = (uint16_t)i;
+			}
+		}
+		if (group_best_index[group] != UINT16_MAX) {
+			group_heap[heap_count] = group;
+			md_wfst_group_heap_up(group_heap, heap_count,
+					      group_best, group_best_index);
+			heap_count++;
 		}
 	}
 	return count;
@@ -934,12 +1291,21 @@ static void md_wfst_close_gap(const struct morsedec_decoder *d,
 		t->character_start = t->mark_tick = 0;
 		t->character_low = 0;
 		t->character_score = 0;
-		t->text_hash =
-		    (t->text_hash ^ event.output_label) * UINT32_C(16777619);
-		t->text_depth++;
 	}
 	md_wfst_lattice_update(d, c, 2);
 	md_word_emit(d, c, 1);
+}
+
+static void md_wfst_idle_step(const struct morsedec_decoder *d,
+			      struct md_channel *c, uint64_t current_tick,
+			      int low_snr)
+{
+	struct md_wfst_decoder *w = &c->wfst;
+	struct md_token *idle = &w->tokens[w->bank][0];
+	idle->run_low |= (uint8_t)!!low_snr;
+	if (idle->run_start &&
+	    current_tick - idle->run_start >= (uint64_t)md_frames(d, 150))
+		md_word_emit(d, c, 1);
 }
 
 static void md_wfst_step(const struct morsedec_decoder *d, struct md_channel *c,
@@ -948,93 +1314,127 @@ static void md_wfst_step(const struct morsedec_decoder *d, struct md_channel *c,
 	struct md_wfst_decoder *w = &c->wfst;
 	if (w->sealed || current_tick <= w->tick)
 		return;
+	p_key =
+	    md_finite(p_key) ? md_clamp(p_key, 1e-10f, 0x1.fffffep-1f) : .5f;
+	int narrow = md_wfst_narrow_marks(c, low_snr);
+	struct md_token *idle = &w->tokens[w->bank][0];
+	if (w->count == 1 && !idle->current_node_id && !idle->history[0] &&
+	    !idle->history[1] && p_key < w->idle_threshold && !c->stats.dirty &&
+	    w->free_count >= 2 * MD_WFST_BEAM) {
+		w->tick = current_tick;
+		md_wfst_idle_step(d, c, current_tick, low_snr);
+		return;
+	}
 	md_wfst_reserve(d, c);
 	if (c->stats.dirty)
 		md_wfst_durations(d, c);
 	w->tick = current_tick;
-	p_key =
-	    md_finite(p_key) ? md_clamp(p_key, 1e-10f, 0x1.fffffep-1f) : .5f;
+	idle = &w->tokens[w->bank][0];
 	/* Exact idle shortcut: both onset edges would be outside the beam.
 	 * The previous convergence pass has already committed both histories.
 	 */
-	struct md_token *idle = &w->tokens[w->bank][0];
 	if (w->count == 1 && !idle->current_node_id && !idle->history[0] &&
 	    !idle->history[1] && p_key < w->idle_threshold) {
-		idle->run_low |= (uint8_t)!!low_snr;
-		if (idle->run_start && current_tick - idle->run_start >=
-					   (uint64_t)md_frames(d, 150))
-			md_word_emit(d, c, 1);
+		md_wfst_idle_step(d, c, current_tick, low_snr);
 		return;
 	}
 	/* The common gap log likelihood cancels during normalization. */
-	float observation[2] = {logf(p_key / (1 - p_key)), 0};
+	float logit;
+	/* Reuse an exact logit only after confirming its input and rounding
+	 * mode. */
+	if (w->logit_valid && p_key == w->logit_probability) {
+		int rounding = fegetround();
+		if (w->logit_rounding_valid && rounding == w->logit_rounding) {
+			logit = w->logit_value;
+		} else {
+			logit = logf(p_key / (1 - p_key));
+			w->logit_value = logit;
+			w->logit_rounding = rounding;
+			w->logit_rounding_valid = 1;
+		}
+	} else {
+		logit = logf(p_key / (1 - p_key));
+		w->logit_probability = p_key;
+		w->logit_value = logit;
+		w->logit_rounding_valid = 0;
+		w->logit_valid = 1;
+	}
+	float observation[2] = {logit, 0};
 	/* Before the expected end of a calibrated dash, allow a frame of
 	 * interference without letting its negative evidence alone prune
 	 * the continuing mark. Onsets and dots retain the full likelihood.
 	 */
-	float dash_frames =
-	    expf(c->stats.mean[MD_WFST_DASH_DURATION]) / d->tick_scale;
-	for (int i = 0; i < w->candidate_count; i++)
-		w->keys[w->candidate_keys[i]] = 0;
+	float dash_frames = w->dash_frames;
+	md_wfst_next_key_epoch(w);
 	w->candidate_count = 0;
+	uint64_t merge_tolerance = (uint64_t)md_frames(d, 1);
+	int single = w->count == 1;
 	float best = MD_NEG;
 	for (int i = 0; i < w->count; i++) {
 		const struct md_token *t = &w->tokens[w->bank][i];
 		const struct md_wfst_node *n =
 		    &md_wfst_nodes[t->current_node_id];
-		if (n->duration_class != MD_WFST_NO_DURATION &&
-		    w->duration_age[n->duration_class] < t->frame_age)
-			md_wfst_prepare_duration(d, c, n->duration_class,
-						 t->frame_age);
+		int kind = n->duration_class;
+		float continuation = w->idle_stay, termination = w->idle_start;
+		if (kind != MD_WFST_NO_DURATION) {
+			md_wfst_prepare_duration(d, c, kind, t->frame_age);
+			continuation = w->continuation[kind][t->frame_age];
+			termination = w->termination[kind][t->frame_age];
+		}
+		float_t leave_score = t->accumulated_score + termination;
+		float_t stay_score = t->accumulated_score + continuation;
+		int clip_dash = !w->acquisition_active &&
+				kind == MD_WFST_DASH_DURATION &&
+				t->frame_age < dash_frames;
+		uint16_t head = t->history[1];
+		if (!single && head && !w->text_ids[head])
+			md_wfst_identify_text(w, head);
 		for (int j = 0; j < n->edge_count; j++) {
 			const struct md_wfst_edge *e =
 			    &md_wfst_edges[n->first_edge + j];
 			int stay = e->target_node == t->current_node_id;
-			float duration =
-			    n->duration_class == MD_WFST_NO_DURATION
-				? (stay ? w->idle_stay : w->idle_start)
-			    : stay ? w->continuation[n->duration_class]
-						    [t->frame_age]
-				   : w->termination[n->duration_class]
-						   [t->frame_age];
 			float acoustic =
 			    observation[e->input_label == MD_WFST_GAP];
-			if (!w->acquisition_active && stay &&
-			    n->duration_class == MD_WFST_DASH_DURATION &&
-			    t->frame_age < dash_frames)
+			if (stay && clip_dash)
 				acoustic = md_max(acoustic, -4.0f);
-			float score = t->accumulated_score + duration +
+			float score = (stay ? stay_score : leave_score) +
 				      e->log_weight + acoustic;
-			if (!md_finite(score) ||
-			    score < best - MD_WFST_BEAM_WIDE)
+			float cutoff =
+			    narrow && md_wfst_nodes[e->target_node].node_type ==
+					  MD_WFST_MARK_NODE
+				? MD_WFST_BEAM_CLEAR
+				: MD_WFST_BEAM_WIDE;
+			if (!md_finite(score) || score < best - cutoff)
 				continue;
 			if (score > best)
 				best = score;
 			struct md_wfst_candidate candidate;
-			candidate.source = (uint16_t)i;
+			candidate.source = (uint8_t)i;
 			candidate.edge = n->first_edge + j;
-			candidate.current_node_id = e->target_node;
+			candidate.current_node_id = (uint8_t)e->target_node;
 			candidate.frame_age =
 			    !e->target_node ? 0
 			    : stay
 				? (t->frame_age + (t->frame_age < MD_WFST_AGES))
 				: 1;
 			candidate.accumulated_score = score;
-			candidate.rank_score = score;
-			candidate.text_hash = t->text_hash;
-			candidate.text_depth = t->text_depth;
-			if (e->output_label && t->mark_tick &&
-			    !w->acquisition_active) {
-				candidate.text_hash =
-				    (candidate.text_hash ^ e->output_label) *
-				    UINT32_C(16777619);
-				candidate.text_depth++;
+			/* One token's outgoing edges have distinct
+			 * destinations. */
+			if (single) {
+				candidate.text_key = 0;
+				w->candidates[w->candidate_count++] = candidate;
+				continue;
 			}
-			md_wfst_candidate_add(w, &candidate,
-					      (uint64_t)md_frames(d, 1));
+			candidate.text_key = w->text_keys[head];
+			if (e->output_label && t->mark_tick &&
+			    !w->acquisition_active)
+				candidate.text_key = md_wfst_text_key(
+				    w->text_ids[head], e->output_label);
+			md_wfst_candidate_add(w, &candidate, merge_tolerance);
 		}
 	}
-	int count = md_wfst_rank(d, c, best, low_snr);
+	int count = single ? md_wfst_rank_single(c, best, narrow)
+			   : md_wfst_rank(d, c, best, narrow);
 	for (int i = 0; i < count; i++) {
 		struct md_wfst_candidate *candidate =
 		    &w->candidates[w->selected[i]];
@@ -1045,8 +1445,6 @@ static void md_wfst_step(const struct morsedec_decoder *d, struct md_channel *c,
 		t->character_score +=
 		    candidate->accumulated_score - t->accumulated_score;
 		t->accumulated_score = candidate->accumulated_score - best;
-		t->text_hash = candidate->text_hash;
-		t->text_depth = candidate->text_depth;
 		struct md_wfst_event event[2] = {0};
 		unsigned int present =
 		    md_wfst_events(c, &w->tokens[w->bank][candidate->source],
@@ -1060,9 +1458,11 @@ static void md_wfst_step(const struct morsedec_decoder *d, struct md_channel *c,
 				    w, t->history[domain], &event[domain],
 				    domain ? (uint8_t)t->current_node_id : 0);
 	}
-	/* Diversity controls membership; retain acoustic ordering for recovery.
+	/* Diversity affects membership, but recovery needs acoustic ordering.
+	 * Rank already emits that order when diversity is disabled.
 	 */
-	md_wfst_order(w, !w->bank, count);
+	if (!single && !w->acquisition_active)
+		md_wfst_order(w, !w->bank, count);
 	w->bank = !w->bank;
 	w->count = count;
 	if (!count) {
@@ -1198,9 +1598,6 @@ void md_wfst_flush(const struct morsedec_decoder *d, struct md_channel *c)
 			t->history[1] =
 			    md_wfst_intern(w, t->history[1], &event, 0);
 			t->character_score = 0;
-			t->text_depth++;
-			t->text_hash = (t->text_hash ^ event.output_label) *
-				       UINT32_C(16777619);
 		}
 	}
 	md_wfst_check_convergence(d, c);

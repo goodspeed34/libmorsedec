@@ -17,7 +17,7 @@ int main(int argc, char **argv)
 	SF_INFO info = {0};
 	SNDFILE *file;
 	int16_t *pcm;
-	size_t count;
+	size_t count, max_active_channels = 0;
 
 	if (argc != 2 || !(file = sf_open(argv[1], SFM_READ, &info)))
 		return 1;
@@ -71,7 +71,33 @@ int main(int argc, char **argv)
 		md_delete(d);
 #endif
 	}
-	puts("]}");
+#ifndef VAIL_BASELINE
+	/* Keep channel-count instrumentation out of the timed runs. */
+	{
+		struct morsedec_config config;
+		morsedec_decoder_t *d;
+		md_config_init(&config);
+		config.sample_rate = 8000;
+		d = md_new(&config);
+		if (!d)
+			return 1;
+		for (size_t offset = 0; offset < count; offset += 85) {
+			if (!md_process_s16(d, pcm + offset, 85))
+				return 1;
+			size_t active = md_get_channel_count(d);
+			if (active > max_active_channels)
+				max_active_channels = active;
+		}
+		md_delete(d);
+	}
+#endif
+	printf("],\"max_active_channels\":");
+#ifdef VAIL_BASELINE
+	printf("null");
+#else
+	printf("%llu", (unsigned long long)max_active_channels);
+#endif
+	puts("}");
 	free(pcm);
 	return 0;
 }

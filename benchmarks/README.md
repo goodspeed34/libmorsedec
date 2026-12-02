@@ -69,8 +69,7 @@ automatic selection when a short message ends directly on its last mark.
 To compare streaming CPU cost with preloaded 8 kHz mono PCM:
 
 ```sh
-cc -O3 -Iinclude benchmarks/speed.c -Lbuild-perf -Wl,-rpath,'$ORIGIN' \
-  -lmorsedec -lsndfile -o build-perf/speed
+meson compile -C build-perf speed
 cc -O3 -DVAIL_BASELINE -Ibuild-vail/src benchmarks/speed.c \
   build-vail/src/*.c -lsndfile -lm -o build-perf/vail-speed
 build-perf/speed build-perf/comparison-audio/w20_s3_t1_r0.wav
@@ -106,7 +105,26 @@ five runs of 1200 hops, process CPU time,
 median/p99/maximum hop wall latency and deadline misses across all runs. Each
 run processes 12.75 seconds of steady input at the default hop cadence. Active
 channel count is included so missing acquisition cannot masquerade as speedup.
-These synthetic cases measure scheduling costs, not decoding accuracy.
+An FNV-1a digest of channel IDs, frequencies and final text is computed outside
+the timed region; compare it across builds for a same-input output check. The
+digest must also remain stable across repeats. These synthetic cases measure
+scheduling costs and output agreement, not radio decoding accuracy.
+
+For a paired worker-budget sweep, use `parallel-speed-sweep.py`:
+
+```sh
+python3 benchmarks/parallel-speed-sweep.py \
+  --executable build-parallel/parallel-speed \
+  --output build-parallel/audio-sweep.json \
+  --carriers 32 --mode audio --sample-rate 48000 \
+  --workers 1 2 4 8 0 --rounds 7 --cpus 0 1 2 3 4 5 6 7
+```
+
+The runner alternates worker-budget order, records the raw process results and
+summarizes wall time, CPU time and hop latency. It verifies that every budget
+acquired the requested channels and produced the same output digest before
+marking the report complete. Omit `--cpus` outside Linux or when affinity is
+not required.
 
 Compare carrier counts 1/2/4/8/16/32 and budgets 1/2/4/0 on an otherwise idle
 host. Spectrum input isolates the band/channel backend; audio and I/Q include
@@ -119,6 +137,32 @@ serial/parallel snapshot checks. Linux also injects partial worker-start and
 allocation failures. Exercise serial builds with `-Dparallel=disabled`, memory
 checks with `-Db_sanitize=address,undefined -Db_lundef=false`, and race checks in a
 separate build with `-Db_sanitize=thread -Db_lundef=false`.
+
+## Profile-guided release build
+
+PGO can improve hot-path layout and inlining without changing decoder scores
+or floating-point precision. Train it on a mix of representative audio and
+multi-channel inputs, then switch the same build directory to profile use:
+
+```sh
+meson setup build-pgo --buildtype=release -Db_pgo=generate
+meson compile -C build-pgo
+meson test -C build-pgo --print-errorlogs
+meson compile -C build-pgo speed parallel-speed
+build-pgo/speed clean-8k.wav
+build-pgo/speed noisy-8k.wav
+build-pgo/parallel-speed 32 0 audio 48000
+build-pgo/parallel-speed 32 0 spectrum 48000
+meson configure build-pgo -Db_pgo=use
+meson compile -C build-pgo
+meson compile -C build-pgo speed parallel-speed
+```
+
+On the measured host, this profile reduced CPU time by 1–6% on clean,
+overlapping and multi-carrier cases; the noisy case was effectively unchanged.
+The PGO and normal release builds produced byte-identical text on 258 audio
+files. Training profiles are workload-specific and should not be shared across
+source revisions.
 
 ## WFST versus legacy accuracy gate
 
@@ -186,6 +230,117 @@ samples per decoder/input by default, and checks input/binary integrity. CPU cos
 is reported separately from the accuracy gate; it is not inferred from CLI wall
 time. Construction, file I/O, teardown and explicit EOF flush are excluded;
 streaming acquisition/replay and the silent tail are included.
+
+## Comparing with the v0.2.0 release tag
+
+Build the release tag in a detached worktree. The tag has no parallel worker
+API; `MD_NO_THREAD_API` lets the shared throughput adapters call its
+single-thread constructors while keeping the measured input and benchmark code
+the same.
+
+```sh
+git worktree add --detach /tmp/libmorsedec-v0.2.0 v0.2.0
+meson setup /tmp/libmorsedec-v0.2.0/build-bench \
+  /tmp/libmorsedec-v0.2.0 --buildtype=release -Dtools=disabled
+meson compile -C /tmp/libmorsedec-v0.2.0/build-bench
+
+cc -O3 -DNDEBUG -I/tmp/libmorsedec-v0.2.0/include benchmarks/speed.c \
+  -L/tmp/libmorsedec-v0.2.0/build-bench \
+  -Wl,-rpath,/tmp/libmorsedec-v0.2.0/build-bench \
+  -lmorsedec -lsndfile -lm -o /tmp/libmorsedec-v0.2.0/build-bench/speed-tag
+cc -O3 -DNDEBUG -DMD_BENCH_SERIAL -Iinclude benchmarks/speed.c \
+  -Lbuild-fast -Wl,-rpath,'$ORIGIN' \
+  -lmorsedec -lsndfile -lm -o build-fast/speed-v020-current
+python3 benchmarks/wfst-speed.py \
+  --decoder current=build-fast/speed-v020-current \
+  --decoder v020=/tmp/libmorsedec-v0.2.0/build-bench/speed-tag \
+  --library current=build-fast/libmorsedec.so \
+  --library v020=/tmp/libmorsedec-v0.2.0/build-bench/libmorsedec.so \
+  --audio build-fast/audio/8000-20-0-0.wav \
+  --audio build-fast/audio/8000-20-1-0.wav \
+  --audio build-fast/audio/8000-20-6-0.wav \
+  --rounds 5 --cpu 2 --output build-fast/v020-mono-comparison.json
+```
+
+For generated-message accuracy, compile `benchmarks/decode.c` against each
+matching header and library, then run `wfst-compare.py --speed-sweep --seeds
+2` with both decoders:
+
+```sh
+cc -O3 -I/tmp/libmorsedec-v0.2.0/include benchmarks/decode.c \
+  -L/tmp/libmorsedec-v0.2.0/build-bench -Wl,-rpath,'$ORIGIN' \
+  -lmorsedec -lsndfile -o /tmp/libmorsedec-v0.2.0/build-bench/decode-tag
+cc -O3 -Iinclude benchmarks/decode.c -Lbuild-fast \
+  -Wl,-rpath,'$ORIGIN' -lmorsedec -lsndfile \
+  -o build-fast/decode-current
+python3 benchmarks/wfst-compare.py --vail build-vail \
+  --vail-build build-vail \
+  --decoder baseline=/tmp/libmorsedec-v0.2.0/build-bench/decode-tag \
+  --decoder worktree=build-fast/decode-current \
+  --library baseline=/tmp/libmorsedec-v0.2.0/build-bench/libmorsedec.so \
+  --library worktree=build-fast/libmorsedec.so \
+  --source baseline=/tmp/libmorsedec-v0.2.0 --source worktree=. \
+  --cache build-fast/v020-accuracy-speed-sweep-cache \
+  --output build-fast/v020-accuracy-speed-sweep.json \
+  --speed-sweep --seeds 2
+```
+
+For 32-carrier throughput, compile the tag adapter from the same
+`parallel-speed.c` source with `-DMD_NO_THREAD_API`; it reports one resolved
+thread. Then alternate the tag's one-thread run with the current
+one-thread and automatic configurations:
+
+```sh
+cc -O3 -DMD_NO_THREAD_API \
+  -I/tmp/libmorsedec-v0.2.0/include benchmarks/parallel-speed.c \
+  -L/tmp/libmorsedec-v0.2.0/build-bench \
+  -Wl,-rpath,/tmp/libmorsedec-v0.2.0/build-bench \
+  -lmorsedec -lm -pthread \
+  -o /tmp/libmorsedec-v0.2.0/build-bench/parallel-speed-tag
+meson compile -C build-fast parallel-speed
+python3 benchmarks/parallel-speed-compare.py \
+  --variant v0.2.0-single \
+  /tmp/libmorsedec-v0.2.0/build-bench/parallel-speed-tag 1 \
+  --variant current-single build-fast/parallel-speed 1 \
+  --variant current-auto build-fast/parallel-speed 0 \
+  --output build-fast/v020-32-audio-comparison.json \
+  --rounds 7 --cpus 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19
+```
+
+The current comparison summary and full reports are in ignored `build-fast`
+artifacts. The measured production architecture and results are summarized in
+[`docs/design.md`](../docs/design.md#release-comparison).
+
+## Per-hop snapshot equivalence
+
+`snapshot.c` hashes public channel metrics, character annotations and text
+snapshots after every processing call, then after flush. Both builds receive the
+same mono WAV, one-hop chunks (or the same deterministic variable chunks), and
+four-second zero tail. This checks streaming revisions and metadata, not just
+final text. Build adapters from the same source against the two immutable
+libraries, then compare a cached corpus:
+
+```sh
+meson compile -C build-perf snapshot
+cc -O3 -Iinclude benchmarks/snapshot.c \
+  -Lbuild-wfst-bench/legacy-build -Wl,-rpath,'$ORIGIN' \
+  -lsndfile -lmorsedec -lm -o build-wfst-bench/legacy-build/snapshot
+python3 benchmarks/snapshot-compare.py \
+  --baseline build-wfst-bench/legacy-build/snapshot \
+  --worktree build-perf/snapshot \
+  --baseline-library build-wfst-bench/legacy-build/libmorsedec.so \
+  --worktree-library build-perf/libmorsedec.so \
+  --audio-dir build-perf/accuracy-audio \
+  --audio-dir build-perf/held-out-audio --limit 516 \
+  --mode fixed --output build-perf/stream-snapshots.json
+```
+
+Directory order is preserved before the global limit is applied, so this
+example checks all primary cases first and then fills to 516 with additional
+cases. The JSON stores each WAV hash, both per-file snapshot digests, sample
+counts, executable/library hashes and the aggregate pass count. A digest
+mismatch exits nonzero after writing the report. Use `--mode variable` to
+compare snapshots under deterministic irregular input chunks.
 
 ## Ham QSO speed sweep
 

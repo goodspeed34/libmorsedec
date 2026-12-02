@@ -161,9 +161,14 @@ static uint16_t md_label(const char *text)
 static uint32_t md_history_fixture(struct md_wfst_decoder *w, uint32_t parent,
 				   struct md_wfst_event event)
 {
-	uint32_t id = w->free_head;
-	assert(id);
-	w->free_head = w->history[id].next;
+	uint32_t id;
+	if (w->free_head) {
+		id = w->free_head;
+		w->free_head = w->history[id].next;
+	} else {
+		id = w->fresh_head++;
+		assert(id < MD_WFST_HISTORY);
+	}
 	w->free_count--;
 	w->history_high = id;
 	w->history[id] =
@@ -352,9 +357,9 @@ static void md_duration_check(void)
 			assert(!w->acquisition_active);
 		}
 		for (int k = 0; k < 5; k++) {
-			md_wfst_prepare_duration(d, c, k, MD_WFST_AGES);
 			double survival = 1;
 			for (int age = 1; age <= MD_WFST_AGES; age++) {
+				md_wfst_prepare_duration(d, c, k, age);
 				double cont = w->continuation[k][age];
 				double end = w->termination[k][age];
 				assert(isfinite(cont) && isfinite(end) &&

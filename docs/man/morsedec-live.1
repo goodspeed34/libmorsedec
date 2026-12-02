@@ -26,10 +26,11 @@ replaces the text snapshots with a full-screen terminal view.
 .TP
 .BI -p " N"
 Maximum processing participants including the caller. Zero (default) selects
-automatic channel parallelism; one creates no workers. Automatic mode uses
-online
-logical CPUs capped by channel capacity, keeping fewer than four runnable
-channels serial. Explicit values permit parallel processing from two channels.
+automatic channel parallelism; one creates no workers. Automatic mode stays
+serial below 32 runnable channels, then uses up to 2 participants for
+32–63, 4 for 64–127, and 8 for 128 or more.
+Online logical CPUs and channel capacity cap the participant count. Explicit
+values permit parallel processing from two channels.
 FFT and band management remain serial. Automatic worker startup failure falls
 back to serial; explicit requests report errors. Small workloads can run faster
 with one participant. N must be a nonnegative decimal integer.

@@ -117,10 +117,11 @@ MORSEDEC_API morsedec_decoder_t *
 md_new_iq(const struct morsedec_config *config);
 /* Thread budgets include the caller: 0 selects automatic scheduling (also
  * used by md_new/md_new_iq), 1 creates no workers, larger values explicitly
- * enable parallel channel processing. Automatic mode uses the online logical
- * CPU count; all budgets are capped by max_channels.
- * Automatic scheduling stays serial below four runnable channels and falls
- * back to serial if worker initialization fails. Explicit parallel requests
+ * enable parallel channel processing. Automatic scheduling stays serial below
+ * 32 runnable channels, then uses up to 2 participants for 32–63, 4 for 64–127,
+ * and 8 for 128 or more. Online logical CPU count and max_channels cap the
+ * budget. Automatic scheduling falls back to serial if worker initialization
+ * fails. Explicit parallel requests
  * fail with ENOTSUP when the backend is unavailable, or the initialization
  * error (e.g. ENOMEM/EAGAIN). Workers and buffers are owned by the decoder;
  * construction creates them, reset preserves them, and deletion joins them.

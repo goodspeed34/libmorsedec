@@ -55,6 +55,7 @@ void md_stats_init(const struct morsedec_decoder *d, struct md_statistics *s)
 	}
 	memcpy(s->covariance, prior, sizeof(prior));
 	s->learning = s->dirty = 1;
+	s->speed = md_speed(s);
 }
 
 double md_score(const struct md_statistics *s, int kind, double duration)
@@ -309,6 +310,7 @@ void md_stats_observe(const struct morsedec_decoder *d, struct md_channel *c,
 		s->window[s->count++] = *element;
 	if (s->count == 14) {
 		reestimate(s, d->tick_scale);
+		s->speed = md_speed(s);
 		s->count = 0;
 		s->dirty = 1;
 		s->learning = 0;

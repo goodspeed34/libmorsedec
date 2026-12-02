@@ -67,6 +67,8 @@ def generate(subset=None):
             if k == 4:
                 outgoing += [(0, label, 0.)]
             outgoing += mark_edges("", label)
+        if len({target for target, _, _ in outgoing}) != len(outgoing):
+            raise ValueError("outgoing edges must have distinct destinations")
         records.append((len(edges), len(outgoing), label,
                         0 if k == 5 else 1 if k < 2 else 2, k))
         for target, output, weight in outgoing:

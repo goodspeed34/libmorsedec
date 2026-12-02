@@ -3,12 +3,23 @@
 
 #ifdef MD_PARALLEL
 #include <pthread.h>
+#ifdef MD_PARALLEL_ATOMIC
+#include <stdatomic.h>
+#endif
 #include <fenv.h>
 #ifdef _WIN32
 #include <windows.h>
 #else
 #include <unistd.h>
 #endif
+
+#define MD_PARALLEL_AUTO_MIN_CHANNELS 32u
+#define MD_PARALLEL_AUTO_MEDIUM_CHANNELS 64u
+#define MD_PARALLEL_AUTO_LARGE_CHANNELS 128u
+#define MD_PARALLEL_AUTO_MEDIUM_THREADS 4u
+#define MD_PARALLEL_AUTO_LARGE_THREADS 8u
+#define MD_PARALLEL_JOB_CHUNK 4u
+#define MD_PARALLEL_LARGE_JOB_CHUNK 8u
 
 struct md_worker {
 	pthread_t thread;
@@ -23,7 +34,12 @@ struct md_parallel {
 	pthread_mutex_t mutex;
 	pthread_cond_t done;
 	fenv_t environment;
-	size_t conditions, started, active, next, count;
+	size_t conditions, started, active, count;
+#ifdef MD_PARALLEL_ATOMIC
+	atomic_size_t next;
+#else
+	size_t next;
+#endif
 	uint64_t generation;
 	int stop, mutex_ready, done_ready;
 };
@@ -44,17 +60,29 @@ static size_t cpu_count(void)
 
 static void run_jobs(struct md_parallel *p)
 {
+	size_t chunk = p->count >= 2 * MD_PARALLEL_AUTO_LARGE_CHANNELS
+			   ? MD_PARALLEL_LARGE_JOB_CHUNK
+			   : MD_PARALLEL_JOB_CHUNK;
 	for (;;) {
-		struct md_channel *c;
-
+		size_t first;
+#ifdef MD_PARALLEL_ATOMIC
+		/* The dispatch mutex publishes the jobs. Each participant
+		 * claims a short contiguous range with one atomic operation. */
+		first = atomic_fetch_add_explicit(&p->next, chunk,
+						  memory_order_relaxed);
+#else
 		pthread_mutex_lock(&p->mutex);
-		if (p->next == p->count) {
-			pthread_mutex_unlock(&p->mutex);
-			return;
-		}
-		c = p->decoder->jobs[p->next++];
+		first = p->next;
+		p->next += chunk;
 		pthread_mutex_unlock(&p->mutex);
-		md_channel_replay(p->decoder, c);
+#endif
+		if (first >= p->count)
+			return;
+		size_t end = first + chunk;
+		if (end > p->count)
+			end = p->count;
+		for (size_t index = first; index < end; index++)
+			md_channel_replay(p->decoder, p->decoder->jobs[index]);
 	}
 }
 
@@ -117,6 +145,23 @@ int md_parallel_init(struct morsedec_decoder *d, size_t threads)
 
 	d->parallel_auto = !threads;
 	d->thread_count = 1;
+	/* Small channel banks lose to worker coordination. Larger configured
+	 * banks can amortize more participants once their jobs are active.
+	 */
+	if (!threads) {
+		if (d->config.max_channels < MD_PARALLEL_AUTO_MIN_CHANNELS)
+			budget = 1;
+		else if (d->config.max_channels <
+			     MD_PARALLEL_AUTO_MEDIUM_CHANNELS &&
+			 budget > 2)
+			budget = 2;
+		else if (d->config.max_channels <
+			     MD_PARALLEL_AUTO_LARGE_CHANNELS &&
+			 budget > MD_PARALLEL_AUTO_MEDIUM_THREADS)
+			budget = MD_PARALLEL_AUTO_MEDIUM_THREADS;
+		else if (budget > MD_PARALLEL_AUTO_LARGE_THREADS)
+			budget = MD_PARALLEL_AUTO_LARGE_THREADS;
+	}
 	if (budget > d->config.max_channels)
 		budget = d->config.max_channels;
 	if (budget == 1)
@@ -126,6 +171,9 @@ int md_parallel_init(struct morsedec_decoder *d, size_t threads)
 		goto fail;
 	d->parallel = p;
 	p->decoder = d;
+#ifdef MD_PARALLEL_ATOMIC
+	atomic_init(&p->next, 0);
+#endif
 	p->workers = calloc(budget - 1, sizeof(*p->workers));
 	if (!p->workers)
 		goto fail;
@@ -163,14 +211,28 @@ void md_parallel_run(struct morsedec_decoder *d, size_t count)
 	struct md_parallel *p = d->parallel;
 	size_t participants = count < d->thread_count ? count : d->thread_count;
 
-	if (!p || count < (d->parallel_auto ? 4u : 2u)) {
+	if (!p ||
+	    count < (d->parallel_auto ? MD_PARALLEL_AUTO_MIN_CHANNELS : 2u)) {
 		for (size_t i = 0; i < count; i++)
 			md_channel_replay(d, d->jobs[i]);
 		return;
 	}
+	if (d->parallel_auto) {
+		size_t limit = count >= MD_PARALLEL_AUTO_LARGE_CHANNELS
+				   ? MD_PARALLEL_AUTO_LARGE_THREADS
+			       : count >= MD_PARALLEL_AUTO_MEDIUM_CHANNELS
+				   ? MD_PARALLEL_AUTO_MEDIUM_THREADS
+				   : 2;
+		if (participants > limit)
+			participants = limit;
+	}
 	pthread_mutex_lock(&p->mutex);
 	fegetenv(&p->environment);
+#ifdef MD_PARALLEL_ATOMIC
+	atomic_store_explicit(&p->next, 0, memory_order_relaxed);
+#else
 	p->next = 0;
+#endif
 	p->count = count;
 	p->active = participants - 1;
 	p->generation++;

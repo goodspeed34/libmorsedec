@@ -58,12 +58,14 @@ Construct with a participant budget, including the caller: 0 is automatic,
 .BR md_get_thread_count (3)
 Query the resolved maximum participant count.
 .PP
-Automatic mode uses online logical CPUs, capped by channel capacity, and keeps
-fewer than four runnable channels serial. Explicit budgets are capped by channel
-capacity and permit parallel execution from two runnable channels. FFT and band
-management remain serial. Automatic worker initialization failure falls back to
-serial; explicit requests report initialization errors or ENOTSUP if
-unsupported.
+Automatic mode stays serial below 32 runnable channels, then uses up to 2
+participants for 32–63 channels, 4 for 64–127, and 8 for 128
+or more, capped by online logical CPU count and channel capacity. Explicit
+budgets are capped
+by channel capacity and permit parallel execution from two runnable channels.
+FFT and band management remain serial. Automatic worker initialization failure
+falls back to serial; explicit requests report initialization errors or ENOTSUP
+if unsupported.
 Workers are created during construction, preserved by reset, and joined by
 deletion. Processing, flush and reset allocate no memory and create no threads.
 Synchronization may wait for worker scheduling. Budget each handle independently

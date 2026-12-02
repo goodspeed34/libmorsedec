@@ -42,10 +42,11 @@ Mono processing calls are invalid for this handle. External power frames are
 also supported on the signed ascending grid. Ownership, allocation and
 lifetime match md_new().
 .PP
-Uses automatic channel parallelism: online logical CPUs capped by channel
-capacity, with serial execution below four runnable channels. Worker startup
-failure falls back to serial. Use the corresponding with_threads constructor
-for an explicit budget, including 1 to create no workers.
+Uses automatic channel parallelism: serial below 32 runnable channels, then
+uses up to 2 participants for 32–63, 4 for 64–127, and 8
+for 128 or more, capped by online logical CPUs and channel capacity. Worker
+startup failure falls back to serial. Use the corresponding with_threads
+constructor for an explicit budget, including 1 to create no workers.
 .SH THREAD SAFETY
 Serialize this call with all FFTW planner and plan-destruction operations in
 the application, including operations for other handles.

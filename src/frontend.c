@@ -25,6 +25,7 @@ int md_frontend_init(struct morsedec_decoder *d)
 	double sum = 0;
 
 	d->audio = calloc(n, sizeof(*d->audio));
+	d->silent_samples = n;
 	d->window = calloc(n, sizeof(*d->window));
 	if (d->iq) {
 		d->quadrature = calloc(n, sizeof(*d->quadrature));
@@ -94,9 +95,49 @@ static void md_window_iq(fftwf_complex *restrict out,
 	}
 }
 
+static int md_frontend_power(float *restrict power,
+			     fftwf_complex *restrict bins, int count,
+			     float scale)
+{
+	int i = 0, nonzero = 0;
+#if defined(SIMDE_X86_SSE_NATIVE) && !defined(__FMA__) && FLT_EVAL_METHOD == 0
+	simde__m128 scale4 = simde_mm_set1_ps(scale);
+	simde__m128 maximum = simde_mm_set1_ps(FLT_MAX);
+	simde__m128 zero = simde_mm_setzero_ps();
+	for (; i <= count - 4; i += 4) {
+		simde__m128 ab = simde_mm_loadu_ps(bins[i]);
+		simde__m128 cd = simde_mm_loadu_ps(bins[i + 2]);
+		simde__m128 re =
+		    simde_mm_shuffle_ps(ab, cd, SIMDE_MM_SHUFFLE(2, 0, 2, 0));
+		simde__m128 im =
+		    simde_mm_shuffle_ps(ab, cd, SIMDE_MM_SHUFFLE(3, 1, 3, 1));
+		simde__m128 square = simde_mm_add_ps(simde_mm_mul_ps(re, re),
+						     simde_mm_mul_ps(im, im));
+		simde__m128 p = simde_mm_mul_ps(square, scale4);
+		simde__m128 value =
+		    simde_mm_and_ps(p, simde_mm_cmple_ps(p, maximum));
+		simde_mm_storeu_ps(power + i, value);
+		nonzero |=
+		    simde_mm_movemask_ps(simde_mm_cmpgt_ps(value, zero)) != 0;
+	}
+#endif
+	for (; i < count; i++) {
+		float re = bins[i][0], im = bins[i][1];
+		float p = (re * re + im * im) * scale;
+		power[i] = md_finite(p) && p <= FLT_MAX ? p : 0;
+		nonzero |= power[i] != 0;
+	}
+	return nonzero;
+}
+
 void md_frontend_frame(struct morsedec_decoder *d)
 {
 	size_t n = d->geometry.fft_size;
+
+	if (d->silent_samples == n) {
+		md_band_silence(d);
+		return;
+	}
 
 	size_t split = n - d->sample_pos;
 	if (d->iq) {
@@ -111,21 +152,24 @@ void md_frontend_frame(struct morsedec_decoder *d)
 				d->window + split, n - split);
 	}
 	fftwf_execute(d->plan);
-	for (int j = 0; j < d->bins; j++) {
-		int k = d->first_bin + j;
-		/* Signed bins are contiguous in the public spectrum; FFTW
-		 * stores negative frequencies at the end of its complex output.
-		 */
-		if (k < 0)
-			k += (int)n;
-		float re = d->fft_output[k][0], im = d->fft_output[k][1];
-		/* A complex exponential has twice the FFT amplitude of a real
-		 * sinusoid with the same peak amplitude. Match the audio scale.
-		 */
-		float power = (re * re + im * im) * (d->iq ? 0.00025f : 0.001f);
-
-		d->power[j] =
-		    md_finite(power) && power <= FLT_MAX ? (float)power : 0;
+	/* A complex exponential has twice the FFT amplitude of a real
+	 * sinusoid with the same peak amplitude. Match the audio scale.
+	 * Negative FFTW bins live at the end of the complex output. */
+	float scale = d->iq ? 0.00025f : 0.001f;
+	int first = d->first_bin;
+	int nonzero = 0;
+	if (first < 0) {
+		int negative = -first < d->bins ? -first : d->bins;
+		nonzero |= md_frontend_power(
+		    d->power, d->fft_output + (int)n + first, negative, scale);
+		nonzero |= md_frontend_power(d->power + negative, d->fft_output,
+					     d->bins - negative, scale);
+	} else {
+		nonzero = md_frontend_power(d->power, d->fft_output + first,
+					    d->bins, scale);
 	}
-	md_band_frame(d, d->power);
+	if (nonzero)
+		md_band_frame(d, d->power);
+	else
+		md_band_silence(d);
 }

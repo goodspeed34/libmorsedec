@@ -17,6 +17,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "internal.h"
+#include <simde/x86/sse.h>
 
 void md_config_init(struct morsedec_config *config)
 {
@@ -66,9 +67,13 @@ static int configure(struct morsedec_decoder *d,
 	d->first_bin = (int)first;
 	d->bins = (int)(limit - first);
 	d->tick_scale = dt / MD_TICK;
+	d->band_decay = powf(0.97f, d->tick_scale);
+	d->peak_decay = powf(0.8f, d->tick_scale);
+	d->floor_decay = powf(0.99f, d->tick_scale);
 	d->history_size = md_frames(d, 200);
 	d->warmup = d->history_size;
 	d->merge_period = md_frames(d, 32);
+	d->silent_channel_limit = 2 * md_frames(d, 141);
 	if ((size_t)d->bins >
 	    SIZE_MAX / (size_t)d->history_size / sizeof(float))
 		return md_fail(EINVAL);
@@ -111,16 +116,21 @@ static morsedec_decoder_t *new_decoder(const struct morsedec_config *config,
 	d->smooth = calloc((size_t)d->bins, sizeof(float));
 	d->ratio = calloc((size_t)d->bins, sizeof(float));
 	d->peaks = calloc((size_t)d->bins, 1);
+	d->zero_spectrum = calloc((size_t)d->bins, sizeof(float));
 	d->history =
 	    calloc((size_t)d->bins * (size_t)d->history_size, sizeof(float));
+	d->history_silent = calloc((size_t)d->history_size, 1);
 	d->channels = calloc(d->config.max_channels, sizeof(*d->channels));
 	d->order = calloc(d->config.max_channels, sizeof(*d->order));
 	d->jobs = calloc(d->config.max_channels, sizeof(*d->jobs));
-	if (!d->power || !d->smooth || !d->ratio || !d->peaks || !d->history ||
+	if (!d->power || !d->smooth || !d->ratio || !d->peaks ||
+	    !d->zero_spectrum || !d->history || !d->history_silent ||
 	    !d->channels || !d->order || !d->jobs) {
 		errno = ENOMEM;
 		goto fail;
 	}
+	memset(d->history_silent, 1, (size_t)d->history_size);
+	d->band_silent = 1;
 	for (size_t i = 0; i < d->config.max_channels; i++) {
 		d->channels[i].word.states = calloc(
 		    (size_t)d->model->count, sizeof(struct md_word_state));
@@ -184,7 +194,9 @@ void md_delete(morsedec_decoder_t *d)
 	free(d->smooth);
 	free(d->ratio);
 	free(d->peaks);
+	free(d->zero_spectrum);
 	free(d->history);
+	free(d->history_silent);
 	if (d->channels)
 		for (size_t i = 0; i < d->config.max_channels; i++)
 			free(d->channels[i].word.states);
@@ -206,14 +218,18 @@ int md_reset(morsedec_decoder_t *d)
 	memset(d->power, 0, (size_t)d->bins * sizeof(float));
 	memset(d->smooth, 0, (size_t)d->bins * sizeof(float));
 	memset(d->ratio, 0, (size_t)d->bins * sizeof(float));
+	memset(d->peaks, 0, (size_t)d->bins);
 	memset(d->history, 0,
 	       (size_t)d->history_size * (size_t)d->bins * sizeof(float));
+	memset(d->history_silent, 1, (size_t)d->history_size);
 	for (size_t i = 0; i < d->config.max_channels; i++)
 		d->channels[i].used = 0;
 	d->frames = 0;
 	d->count = 0;
 	d->current = NULL;
 	d->sample_pos = d->hop_fill = 0;
+	d->silent_samples = d->geometry.fft_size;
+	d->band_silent = 1;
 	d->mode = d->flushed = 0;
 	d->noise = 0;
 	return MORSEDEC_SUCCESS;
@@ -227,16 +243,224 @@ int md_get_geometry(const morsedec_decoder_t *d, struct morsedec_geometry *g)
 	return MORSEDEC_SUCCESS;
 }
 
-static void sample(struct morsedec_decoder *d, float x, float q)
+static size_t md_input_span(const struct morsedec_decoder *d, size_t count)
 {
-	d->audio[d->sample_pos] = md_finite(x) ? md_clamp(x, -1, 1) : 0;
-	if (d->iq)
-		d->quadrature[d->sample_pos] =
-		    md_finite(q) ? md_clamp(q, -1, 1) : 0;
-	d->sample_pos = (d->sample_pos + 1) % d->geometry.fft_size;
-	if (++d->hop_fill == d->geometry.hop_size) {
+	size_t ring = d->geometry.fft_size - d->sample_pos;
+	size_t hop = d->geometry.hop_size - d->hop_fill;
+	size_t span = ring < hop ? ring : hop;
+
+	return count < span ? count : span;
+}
+
+static void md_input_advance(struct morsedec_decoder *d, size_t span,
+			     int nonzero)
+{
+	size_t n = d->geometry.fft_size;
+
+	/* Count only contiguous spans known to be zero. The FFT may be
+	 * skipped after they cover the entire aperture. */
+	d->silent_samples = nonzero ? 0 : d->silent_samples + span;
+	if (d->silent_samples > n)
+		d->silent_samples = n;
+	d->sample_pos += span;
+	if (d->sample_pos == n)
+		d->sample_pos = 0;
+	d->hop_fill += span;
+	if (d->hop_fill == d->geometry.hop_size) {
 		d->hop_fill = 0;
 		md_frontend_frame(d);
+	}
+}
+
+static float md_pcm_float(float x)
+{
+	return md_finite(x) ? md_clamp(x, -1, 1) : 0;
+}
+
+#if defined(SIMDE_X86_SSE_NATIVE) && FLT_EVAL_METHOD == 0
+static inline simde__m128 md_pcm_float4(simde__m128 x)
+{
+	simde__m128 inf = simde_mm_set1_ps(INFINITY);
+	/* Inspect only the exponent, so signaling NaNs are never compared. */
+	simde__m128 valid = simde_mm_cmplt_ps(simde_mm_and_ps(x, inf), inf);
+	x = simde_mm_and_ps(x, valid);
+	return simde_mm_max_ps(simde_mm_set1_ps(-1),
+			       simde_mm_min_ps(simde_mm_set1_ps(1), x));
+}
+#endif
+
+static int md_input_idle(const struct morsedec_decoder *d)
+{
+	return !d->count && d->silent_samples == d->geometry.fft_size;
+}
+
+static int md_input_skip_idle(struct morsedec_decoder *d, size_t count)
+{
+	size_t n = d->geometry.fft_size, hop = d->geometry.hop_size;
+	size_t tail = d->hop_fill + count % hop;
+	size_t frames = count / hop + tail / hop;
+	if (frames > UINT64_MAX - d->frames)
+		return 0;
+	size_t length = count < n ? count : n;
+	size_t first = n - d->sample_pos;
+	if (first > length)
+		first = length;
+	/* Preserve the sample ring exactly, including replacement of -0. */
+	memset(d->audio + d->sample_pos, 0, first * sizeof(*d->audio));
+	memset(d->audio, 0, (length - first) * sizeof(*d->audio));
+	if (d->iq) {
+		memset(d->quadrature + d->sample_pos, 0,
+		       first * sizeof(*d->quadrature));
+		memset(d->quadrature, 0,
+		       (length - first) * sizeof(*d->quadrature));
+	}
+	d->hop_fill = tail % hop;
+	d->sample_pos = (d->sample_pos + count % n) % n;
+	md_band_idle(d, frames);
+	return 1;
+}
+
+static size_t md_input_zero_prefix(const void *samples, size_t count,
+				   size_t sample_bytes)
+{
+	static const unsigned char zeros[4096];
+	const unsigned char *input = samples;
+	size_t block = sizeof(zeros) / sample_bytes, prefix = 0;
+
+	while (count) {
+		size_t span = count < block ? count : block;
+		size_t bytes = span * sample_bytes;
+		if (memcmp(input, zeros, bytes))
+			break;
+		input += bytes;
+		prefix += span;
+		count -= span;
+	}
+	return prefix;
+}
+
+static inline size_t md_input_skip_zeros(struct morsedec_decoder *d,
+					 const void *samples, size_t count,
+					 size_t sample_bytes)
+{
+	if (count < d->geometry.hop_size || !md_input_idle(d))
+		return 0;
+	size_t zeros = md_input_zero_prefix(samples, count, sample_bytes);
+	return zeros && md_input_skip_idle(d, zeros) ? zeros : 0;
+}
+
+static void md_input_float(struct morsedec_decoder *d, const float *samples,
+			   size_t count, size_t components)
+{
+	while (count) {
+		size_t zeros = md_input_skip_zeros(
+		    d, samples, count, components * sizeof(*samples));
+		if (zeros) {
+			samples += components * zeros;
+			count -= zeros;
+			continue;
+		}
+		size_t span = md_input_span(d, count);
+		float *audio = d->audio + d->sample_pos;
+		size_t i = 0;
+		int nonzero = 0;
+#if defined(SIMDE_X86_SSE_NATIVE) && FLT_EVAL_METHOD == 0
+		simde__m128 zero = simde_mm_setzero_ps(), seen = zero;
+		if (components == 2) {
+			float *q = d->quadrature + d->sample_pos;
+			for (; i + 4 <= span; i += 4) {
+				simde__m128 ab =
+				    simde_mm_loadu_ps(samples + 2 * i);
+				simde__m128 cd =
+				    simde_mm_loadu_ps(samples + 2 * i + 4);
+				simde__m128 re =
+				    md_pcm_float4(simde_mm_shuffle_ps(
+					ab, cd, SIMDE_MM_SHUFFLE(2, 0, 2, 0)));
+				simde__m128 im =
+				    md_pcm_float4(simde_mm_shuffle_ps(
+					ab, cd, SIMDE_MM_SHUFFLE(3, 1, 3, 1)));
+				simde_mm_storeu_ps(audio + i, re);
+				simde_mm_storeu_ps(q + i, im);
+				seen = simde_mm_or_ps(
+				    seen, simde_mm_or_ps(
+					      simde_mm_cmpneq_ps(re, zero),
+					      simde_mm_cmpneq_ps(im, zero)));
+			}
+		} else {
+			for (; i + 4 <= span; i += 4) {
+				simde__m128 x = md_pcm_float4(
+				    simde_mm_loadu_ps(samples + i));
+				simde_mm_storeu_ps(audio + i, x);
+				seen = simde_mm_or_ps(
+				    seen, simde_mm_cmpneq_ps(x, zero));
+			}
+		}
+		nonzero = simde_mm_movemask_ps(seen);
+#endif
+		for (size_t j = i; j < span; j++) {
+			float x = md_pcm_float(samples[components * j]);
+			audio[j] = x;
+			nonzero |= x != 0;
+		}
+		if (components == 2) {
+			float *q = d->quadrature + d->sample_pos;
+			for (; i < span; i++) {
+				float x = md_pcm_float(samples[2 * i + 1]);
+				q[i] = x;
+				nonzero |= x != 0;
+			}
+		}
+		md_input_advance(d, span, nonzero);
+		samples += components * span;
+		count -= span;
+	}
+}
+
+static void md_input_s16(struct morsedec_decoder *d, const int16_t *samples,
+			 size_t count, size_t components)
+{
+	while (count) {
+		size_t zeros = md_input_skip_zeros(
+		    d, samples, count, components * sizeof(*samples));
+		if (zeros) {
+			samples += components * zeros;
+			count -= zeros;
+			continue;
+		}
+		size_t span = md_input_span(d, count);
+		float *audio = d->audio + d->sample_pos;
+		int nonzero = 0;
+		for (size_t i = 0; i < span; i++) {
+			int x = samples[components * i];
+			audio[i] = x / 32768.0f;
+			nonzero |= x;
+		}
+		if (components == 2) {
+			float *q = d->quadrature + d->sample_pos;
+			for (size_t i = 0; i < span; i++) {
+				int x = samples[2 * i + 1];
+				q[i] = x / 32768.0f;
+				nonzero |= x;
+			}
+		}
+		md_input_advance(d, span, nonzero);
+		samples += components * span;
+		count -= span;
+	}
+}
+
+static void md_input_silence(struct morsedec_decoder *d, size_t count)
+{
+	while (count) {
+		if (md_input_idle(d) && md_input_skip_idle(d, count))
+			return;
+		size_t span = md_input_span(d, count);
+		memset(d->audio + d->sample_pos, 0, span * sizeof(*d->audio));
+		if (d->iq)
+			memset(d->quadrature + d->sample_pos, 0,
+			       span * sizeof(*d->quadrature));
+		md_input_advance(d, span, 0);
+		count -= span;
 	}
 }
 
@@ -245,8 +469,7 @@ int md_process(morsedec_decoder_t *d, const float *samples, size_t count)
 	if (!d || d->iq || (!samples && count) || d->mode == 2 || d->flushed)
 		return md_fail(EINVAL);
 	d->mode = 1;
-	for (size_t i = 0; i < count; i++)
-		sample(d, samples[i], 0);
+	md_input_float(d, samples, count, 1);
 	return MORSEDEC_SUCCESS;
 }
 
@@ -255,8 +478,7 @@ int md_process_s16(morsedec_decoder_t *d, const int16_t *samples, size_t count)
 	if (!d || d->iq || (!samples && count) || d->mode == 2 || d->flushed)
 		return md_fail(EINVAL);
 	d->mode = 1;
-	for (size_t i = 0; i < count; i++)
-		sample(d, samples[i] / 32768.0f, 0);
+	md_input_s16(d, samples, count, 1);
 	return MORSEDEC_SUCCESS;
 }
 
@@ -266,8 +488,7 @@ int md_process_iq(morsedec_decoder_t *d, const float *interleaved, size_t count)
 	    d->mode == 2 || d->flushed)
 		return md_fail(EINVAL);
 	d->mode = 1;
-	for (size_t i = 0; i < count; i++)
-		sample(d, interleaved[2 * i], interleaved[2 * i + 1]);
+	md_input_float(d, interleaved, count, 2);
 	return MORSEDEC_SUCCESS;
 }
 
@@ -278,9 +499,7 @@ int md_process_iq_s16(morsedec_decoder_t *d, const int16_t *interleaved,
 	    d->mode == 2 || d->flushed)
 		return md_fail(EINVAL);
 	d->mode = 1;
-	for (size_t i = 0; i < count; i++)
-		sample(d, interleaved[2 * i] / 32768.0f,
-		       interleaved[2 * i + 1] / 32768.0f);
+	md_input_s16(d, interleaved, count, 2);
 	return MORSEDEC_SUCCESS;
 }
 
@@ -290,10 +509,18 @@ int md_process_spectrum(morsedec_decoder_t *d, const float *power, size_t count)
 	    d->flushed)
 		return md_fail(EINVAL);
 	d->mode = 2;
-	for (int i = 0; i < d->bins; i++)
+	int nonzero = 0;
+	for (int i = 0; i < d->bins; i++) {
 		d->power[i] =
 		    md_finite(power[i]) && power[i] > 0 ? power[i] : 0;
-	md_band_frame(d, d->power);
+		nonzero |= d->power[i] > 0;
+	}
+	if (nonzero)
+		md_band_frame(d, d->power);
+	else if (d->count)
+		md_band_silence(d);
+	else
+		md_band_idle(d, 1);
 	return MORSEDEC_SUCCESS;
 }
 
@@ -306,14 +533,12 @@ int md_flush(morsedec_decoder_t *d)
 	/* Drain FFT and delayed keying observations before WFST finalization.
 	 */
 	if (d->mode != 2) {
-		while (d->hop_fill)
-			sample(d, 0, 0);
-		for (uint32_t i = 0; i < d->geometry.sample_rate; i++)
-			sample(d, 0, 0);
+		if (d->hop_fill)
+			md_input_silence(d, d->geometry.hop_size - d->hop_fill);
+		md_input_silence(d, d->geometry.sample_rate);
 	} else {
-		memset(d->power, 0, (size_t)d->bins * sizeof(float));
 		for (int i = 0; i < md_frames(d, 100); i++)
-			md_band_frame(d, d->power);
+			md_band_silence(d);
 	}
 	for (size_t i = 0; i < d->count; i++) {
 		struct md_channel *c = d->order[i];

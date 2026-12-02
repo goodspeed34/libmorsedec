@@ -18,10 +18,22 @@
  */
 #include "internal.h"
 
+_Static_assert(!(MD_TIME_MAX & (MD_TIME_MAX - 1)),
+	       "Signal history depth must be a power of two");
+
 void md_filter_init(struct md_filter *f, int n)
 {
 	memset(f, 0, sizeof(*f));
 	f->n = n;
+}
+
+static inline float md_filter_extremum(float x, float y, int maximum)
+{
+	/* Signal-filter samples are nonnegative; keep the general fallback for
+	 * signed zero, negative values and NaNs. */
+	if (x > 0 && y > 0)
+		return maximum ? (x > y ? x : y) : (x < y ? x : y);
+	return md_extremum(x, y, maximum);
 }
 
 /* Block suffix extrema: constant amortized work and first-value priming. */
@@ -43,16 +55,14 @@ float md_extreme(struct md_filter *f, float x, int maximum)
 
 		for (int i = n - 2; i >= 0; i--) {
 			f->ring[i] = acc;
-			acc = maximum ? md_max(acc, f->ring[i + n])
-				      : md_min(acc, f->ring[i + n]);
+			acc = md_filter_extremum(acc, f->ring[i + n], maximum);
 		}
 		f->acc = x;
 		f->pos -= n;
 		return acc;
 	}
-	f->acc = maximum ? md_max(f->acc, x) : md_min(f->acc, x);
-	return maximum ? md_max(f->acc, f->ring[f->pos - n])
-		       : md_min(f->acc, f->ring[f->pos - n]);
+	f->acc = md_filter_extremum(f->acc, x, maximum);
+	return md_filter_extremum(f->acc, f->ring[f->pos - n], maximum);
 }
 
 /* Compensated binary32 summation bounds cancellation in sliding means. */
@@ -75,23 +85,27 @@ float md_average(struct md_filter *f, float x)
 		md_filter_add(f, -f->acc);
 		md_filter_add(f, x);
 	}
-	f->pos = (f->pos + 1) % f->n;
+	if (++f->pos == f->n)
+		f->pos = 0;
 	f->acc = f->ring[f->pos];
 	return f->sum / f->n;
 }
 
 void md_channel_init(struct morsedec_decoder *d, struct md_channel *c, int bin)
 {
-	struct md_word_state *states = c->word.states;
-
-	memset(c, 0, sizeof(*c));
-	c->word.states = states;
+	c->state = c->age = c->last_signal = c->pinned = c->changed = 0;
 	c->bin = bin;
 	c->used = 1;
 	c->id = ++d->next_id;
 	c->next_frame = d->frames > (uint64_t)d->history_size
 			    ? d->frames - d->history_size + 1
 			    : 1;
+	c->offset = c->floor = c->envelope = c->strength = 0;
+	c->probability = c->square = c->power = 0;
+	c->mean_length = c->carrier = c->quiet = 0;
+	c->silent_run = 0;
+	memset(c->memory, 0, sizeof(c->memory));
+	c->memory_pos = 0;
 	md_filter_init(&c->floor_max, md_frames(d, 11));
 	md_filter_init(&c->floor_min, md_frames(d, 51));
 	md_filter_init(&c->env_avg, md_frames(d, 71));
@@ -100,127 +114,27 @@ void md_channel_init(struct morsedec_decoder *d, struct md_channel *c, int bin)
 	md_filter_init(&c->thr_avg, md_frames(d, 9));
 	md_filter_init(&c->thr_min, md_frames(d, 111));
 	md_stats_init(d, &c->stats);
+	c->seg.step = 0;
 	md_segment_init(d, c);
 	md_word_reset(d, &c->word);
+	c->message.count = 0;
 }
 
-void md_signal_frame(const struct morsedec_decoder *d, struct md_channel *c,
-		     const float *s, uint64_t frame)
+static inline float *md_signal_history(struct md_channel *c, unsigned int delay)
 {
-	float shape[21], shoulder = 0, outer = 0;
-	float mx, mn, amp, prom, sample, v, input;
-	float (*mem)[8] = c->memory;
-	int old_carrier = c->carrier;
-	int found = 0, offset = 0;
+	return c->memory[(c->memory_pos + delay) & (MD_TIME_MAX - 1)];
+}
 
-	/* Track an undilated power maximum behind a peakiness gate. */
-	for (int off = -2; off <= 2; off++) {
-		int i = c->bin + off;
-		if (d->ratio[i] > 7.5f && s[i] > s[i - 1] && s[i] > s[i + 1]) {
-			found = 1;
-			offset = off;
-			break;
-		}
-	}
-	if (found) {
-		int move;
-		c->offset = powf(0.97f, d->tick_scale) * c->offset +
-			    (1 - powf(0.97f, d->tick_scale)) * offset;
-		move = (int)nearbyint(c->offset);
-		c->bin += move;
-		c->offset -= move;
-	}
-	if (c->bin < 10)
-		c->bin = 10;
-	if (c->bin > d->bins - 11)
-		c->bin = d->bins - 11;
-	c->power = powf(0.97f, d->tick_scale) * c->power +
-		   (1 - powf(0.97f, d->tick_scale)) * s[c->bin];
-	mx = md_extreme(&c->floor_max, d->noise, 1);
-	mn = md_extreme(&c->floor_min, mx, 0);
-	c->floor = powf(0.99f, d->tick_scale) * c->floor +
-		   (1 - powf(0.99f, d->tick_scale)) * mn;
-	if (c->floor == 0)
-		c->floor = d->noise;
-	if (c->floor < 1e-20f)
-		c->floor = s[c->bin];
-	for (int i = 0; i < 21; i++)
-		shape[i] = s[c->bin + i - 10] / (c->floor + 1e-12f);
-	for (int i = 4; i <= 10; i++) {
-		float power = logf(shape[10 - i] * shape[10 + i] + 1e-12f);
+static int md_signal_idle_ready(const struct morsedec_decoder *d,
+				const struct md_channel *c)
+{
+	return c->silent_run >= (unsigned int)d->silent_channel_limit &&
+	       !c->carrier && c->quiet == md_frames(d, 100);
+}
 
-		if (i <= 8)
-			shoulder += power;
-		if (i >= 6)
-			outer += power;
-	}
-	amp = sqrtf(shape[10]);
-	prom = md_max(0, amp - expf(shoulder / 16));
-	/* Bound threshold adaptation on nearly noiseless signals. Otherwise
-	 * tiny floor estimates give long marks enough leverage to hide the
-	 * following shorter marks, despite their ample absolute SNR. */
-	prom = md_min(prom, 200);
-
-	/* Delay taps and filter lengths are expressed in physical time. */
-	memmove(mem + 1, mem, (size_t)md_frames(d, 38) * sizeof(*mem));
-	memset(mem[0], 0, sizeof(*mem));
-	mem[0][0] = amp;
-	mem[0][1] = prom;
-	/* Dimensionless log power contrast against ten shoulder bins. */
-	mem[0][3] = logf(shape[10] + 1e-12f) - shoulder / 10;
-	mem[0][5] = logf(shape[10] + 1e-12f) - outer / 10;
-	sample = md_min(mem[md_frames(d, 1)][1],
-			md_max(mem[md_frames(d, 2)][1], prom));
-	mem[0][2] = sample;
-	c->envelope = md_average(&c->env_avg, sample);
-	c->carrier = c->envelope > (old_carrier ? 1.0f : 1.3f);
-	c->quiet = c->carrier ? 0 : c->quiet + (c->quiet < md_frames(d, 100));
-	c->strength = md_extreme(&c->peak_hold, c->envelope, 1);
-	v = md_average(&c->thr_avg, md_extreme(&c->max_short, sample, 1));
-	mem[0][4] = 0.4f * md_max(v - 0.8f, 0) + 0.8f;
-	if (mem[md_frames(d, 13)][2] <
-		md_max(mem[md_frames(d, 12)][2], mem[md_frames(d, 14)][2]) ||
-	    mem[1][4] > 3 || mem[md_frames(d, 13)][2] <= 0.5f * (mem[1][6] + 3))
-		input = 3;
-	else
-		input = md_min(
-		    3,
-		    0.35f * md_max(mem[md_frames(d, 14)][1] - 0.8f, 0) + 0.8f);
-	v = md_max(md_extreme(&c->thr_min, input, 0), mem[md_frames(d, 23)][4]);
-	mem[0][6] = v;
-	input = md_max(0.3f, mem[md_frames(d, 36)][1]) - v;
-	input = input > 5 ? 0.9999f : input < -5 ? -0.9999f : tanhf(input);
-	c->probability = c->carrier ? 0.5f * input + 0.5f : 0.003f;
-	{
-		/* Use the same delayed time as the keying observation. A high
-		 * amplitude alone is insufficient evidence of a tonal mark. */
-		float contrast = mem[md_frames(d, 36)][3];
-		/* Short marks extend into the inner shoulders. Infer their
-		 * width from the full timing model, so hand-keyed dots alone do
-		 * not weaken noise rejection. Apply the latest estimate to both
-		 * observations at the same delayed time. */
-		float fast = md_clamp((md_speed(&c->stats) - 28) / 6, 0, 1);
-		contrast += fast * (mem[md_frames(d, 36)][5] - contrast);
-		float confidence =
-		    0.5f * tanhf(2 * (contrast - logf(8))) + 0.5f;
-		c->probability =
-		    md_max(0.00005f, md_min(c->probability, confidence));
-	}
-	if (c->probability > 0.8f) {
-		int n = c->mean_length;
-		float delayed = mem[md_frames(d, 36)][0];
-		c->square = (c->square * n + delayed * delayed) / (n + 1);
-		if (n < md_frames(d, 2048))
-			c->mean_length++;
-	}
-	/* Lattice lookahead may delay publication while symbol evidence
-	 * advances. */
-	uint64_t previous_decode = c->decode_frame;
-	c->seg.step = frame;
-	md_segment_step(d, c, c->envelope < 1.3f, c->probability,
-			old_carrier && !c->carrier);
-	if (c->stats.learning && c->quiet == md_frames(d, 75))
-		md_stats_commit(d, c, NULL, 0, 1);
+static void md_signal_state_step(const struct morsedec_decoder *d,
+				 struct md_channel *c, uint64_t previous_decode)
+{
 	if (c->state == 0) {
 		if (c->stats.trained || c->pinned) {
 			c->state = 1;
@@ -248,4 +162,217 @@ void md_signal_frame(const struct morsedec_decoder *d, struct md_channel *c,
 			c->state = 3;
 		}
 	}
+}
+
+static void md_signal_idle_step(const struct morsedec_decoder *d,
+				struct md_channel *c, const float *s,
+				float *current, uint64_t frame, int delay_12,
+				int delay_13, int delay_14, int delay_23,
+				int delay_36)
+{
+	/* Known-zero spectra settle all feature and extrema windows. Carry
+	 * their stable values forward, but keep updating filters, confidence
+	 * and WFST.
+	 */
+	float mx = md_extreme(&c->floor_max, d->noise, 1);
+	float mn = md_extreme(&c->floor_min, mx, 0);
+	float v, input;
+	c->floor = d->floor_decay * c->floor + (1 - d->floor_decay) * mn;
+	if (c->floor == 0)
+		c->floor = d->noise;
+	if (c->floor < 1e-20f)
+		c->floor = s[c->bin];
+	c->power = d->band_decay * c->power + (1 - d->band_decay) * s[c->bin];
+	memcpy(current, md_signal_history(c, 1), sizeof(c->memory[0]));
+	c->envelope = md_average(&c->env_avg, 0);
+	c->carrier = c->envelope > 1.3f;
+	c->quiet = c->carrier ? 0 : c->quiet + (c->quiet < md_frames(d, 100));
+	c->strength = md_extreme(&c->peak_hold, c->envelope, 1);
+	v = md_average(&c->thr_avg, md_extreme(&c->max_short, 0, 1));
+	current[4] = 0.4f * md_max(v - 0.8f, 0) + 0.8f;
+	if (md_signal_history(c, (unsigned int)delay_13)[2] <
+		md_max(md_signal_history(c, (unsigned int)delay_12)[2],
+		       md_signal_history(c, (unsigned int)delay_14)[2]) ||
+	    md_signal_history(c, 1)[4] > 3 ||
+	    md_signal_history(c, (unsigned int)delay_13)[2] <=
+		0.5f * (md_signal_history(c, 1)[6] + 3))
+		input = 3;
+	else
+		input =
+		    md_min(3, 0.35f * md_max(md_signal_history(
+						 c, (unsigned int)delay_14)[1] -
+						 0.8f,
+					     0) +
+				  0.8f);
+	v = md_max(md_extreme(&c->thr_min, input, 0),
+		   md_signal_history(c, (unsigned int)delay_23)[4]);
+	current[6] = v;
+	input =
+	    md_max(0.3f, md_signal_history(c, (unsigned int)delay_36)[1]) - v;
+	input = input > 5 ? 0.9999f : input < -5 ? -0.9999f : tanhf(input);
+	c->probability = c->carrier ? 0.5f * input + 0.5f : 0.003f;
+	{
+		float contrast =
+		    md_signal_history(c, (unsigned int)delay_36)[3];
+		float fast = md_clamp((c->stats.speed - 28) / 6, 0, 1);
+		contrast +=
+		    fast * (md_signal_history(c, (unsigned int)delay_36)[5] -
+			    contrast);
+		float confidence =
+		    0.5f * tanhf(2 * (contrast - logf(8))) + 0.5f;
+		c->probability =
+		    md_max(0.00005f, md_min(c->probability, confidence));
+	}
+	if (c->probability > 0.8f) {
+		int n = c->mean_length;
+		float delayed = md_signal_history(c, (unsigned int)delay_36)[0];
+		c->square = (c->square * n + delayed * delayed) / (n + 1);
+		if (n < md_frames(d, 2048))
+			c->mean_length++;
+	}
+	uint64_t previous_decode = c->decode_frame;
+	c->seg.step = frame;
+	md_segment_step(d, c, c->envelope < 1.3f, c->probability, 0);
+	md_signal_state_step(d, c, previous_decode);
+}
+
+void md_signal_frame(const struct morsedec_decoder *d, struct md_channel *c,
+		     const float *s, uint64_t frame, int silent)
+{
+	float shape[21], shoulder = 0, outer = 0;
+	float mx, mn, amp, prom, sample, v, input;
+	float *current;
+	int old_carrier = c->carrier;
+	int found = 0, offset = 0;
+	int delay_1 = md_frames(d, 1), delay_2 = md_frames(d, 2);
+	int delay_12 = md_frames(d, 12), delay_13 = md_frames(d, 13);
+	int delay_14 = md_frames(d, 14), delay_23 = md_frames(d, 23);
+	int delay_36 = md_frames(d, 36);
+	if (silent) {
+		if (c->silent_run < (unsigned int)d->silent_channel_limit)
+			c->silent_run++;
+	} else {
+		c->silent_run = 0;
+	}
+
+	/* Rotate the history head instead of shifting every retained row. */
+	c->memory_pos = (c->memory_pos - 1) & (MD_TIME_MAX - 1);
+	current = md_signal_history(c, 0);
+	if (silent && md_signal_idle_ready(d, c)) {
+		md_signal_idle_step(d, c, s, current, frame, delay_12, delay_13,
+				    delay_14, delay_23, delay_36);
+		return;
+	}
+
+	/* Track an undilated power maximum behind a peakiness gate. */
+	for (int off = -2; off <= 2; off++) {
+		int i = c->bin + off;
+		if (d->ratio[i] > 7.5f && s[i] > s[i - 1] && s[i] > s[i + 1]) {
+			found = 1;
+			offset = off;
+			break;
+		}
+	}
+	if (found) {
+		int move;
+		c->offset =
+		    d->band_decay * c->offset + (1 - d->band_decay) * offset;
+		move = (int)nearbyint(c->offset);
+		c->bin += move;
+		c->offset -= move;
+	}
+	if (c->bin < 10)
+		c->bin = 10;
+	if (c->bin > d->bins - 11)
+		c->bin = d->bins - 11;
+	c->power = d->band_decay * c->power + (1 - d->band_decay) * s[c->bin];
+	mx = md_extreme(&c->floor_max, d->noise, 1);
+	mn = md_extreme(&c->floor_min, mx, 0);
+	c->floor = d->floor_decay * c->floor + (1 - d->floor_decay) * mn;
+	if (c->floor == 0)
+		c->floor = d->noise;
+	if (c->floor < 1e-20f)
+		c->floor = s[c->bin];
+	for (int i = 0; i < 21; i++)
+		shape[i] = s[c->bin + i - 10] / (c->floor + 1e-12f);
+	for (int i = 4; i <= 10; i++) {
+		float power = logf(shape[10 - i] * shape[10 + i] + 1e-12f);
+
+		if (i <= 8)
+			shoulder += power;
+		if (i >= 6)
+			outer += power;
+	}
+	amp = sqrtf(shape[10]);
+	prom = md_max(0, amp - expf(shoulder / 16));
+	/* Bound threshold adaptation on nearly noiseless signals. Otherwise
+	 * tiny floor estimates give long marks enough leverage to hide the
+	 * following shorter marks, despite their ample absolute SNR. */
+	prom = md_min(prom, 200);
+
+	/* Delay taps and filter lengths are expressed in physical time. */
+	current[0] = amp;
+	current[1] = prom;
+	/* Dimensionless log power contrast against ten shoulder bins. */
+	current[3] = logf(shape[10] + 1e-12f) - shoulder / 10;
+	current[5] = logf(shape[10] + 1e-12f) - outer / 10;
+	sample = md_min(md_signal_history(c, delay_1)[1],
+			md_max(md_signal_history(c, delay_2)[1], prom));
+	current[2] = sample;
+	c->envelope = md_average(&c->env_avg, sample);
+	c->carrier = c->envelope > (old_carrier ? 1.0f : 1.3f);
+	c->quiet = c->carrier ? 0 : c->quiet + (c->quiet < md_frames(d, 100));
+	c->strength = md_extreme(&c->peak_hold, c->envelope, 1);
+	v = md_average(&c->thr_avg, md_extreme(&c->max_short, sample, 1));
+	current[4] = 0.4f * md_max(v - 0.8f, 0) + 0.8f;
+	if (md_signal_history(c, delay_13)[2] <
+		md_max(md_signal_history(c, delay_12)[2],
+		       md_signal_history(c, delay_14)[2]) ||
+	    md_signal_history(c, 1)[4] > 3 ||
+	    md_signal_history(c, delay_13)[2] <=
+		0.5f * (md_signal_history(c, 1)[6] + 3))
+		input = 3;
+	else
+		input = md_min(
+		    3, 0.35f * md_max(md_signal_history(c, delay_14)[1] - 0.8f,
+				      0) +
+			   0.8f);
+	v = md_max(md_extreme(&c->thr_min, input, 0),
+		   md_signal_history(c, delay_23)[4]);
+	current[6] = v;
+	input = md_max(0.3f, md_signal_history(c, delay_36)[1]) - v;
+	input = input > 5 ? 0.9999f : input < -5 ? -0.9999f : tanhf(input);
+	c->probability = c->carrier ? 0.5f * input + 0.5f : 0.003f;
+	{
+		/* Use the same delayed time as the keying observation. A high
+		 * amplitude alone is insufficient evidence of a tonal mark. */
+		float contrast = md_signal_history(c, delay_36)[3];
+		/* Short marks extend into the inner shoulders. Infer their
+		 * width from the full timing model, so hand-keyed dots alone do
+		 * not weaken noise rejection. Apply the latest estimate to both
+		 * observations at the same delayed time. */
+		float fast = md_clamp((c->stats.speed - 28) / 6, 0, 1);
+		contrast +=
+		    fast * (md_signal_history(c, delay_36)[5] - contrast);
+		float confidence =
+		    0.5f * tanhf(2 * (contrast - logf(8))) + 0.5f;
+		c->probability =
+		    md_max(0.00005f, md_min(c->probability, confidence));
+	}
+	if (c->probability > 0.8f) {
+		int n = c->mean_length;
+		float delayed = md_signal_history(c, delay_36)[0];
+		c->square = (c->square * n + delayed * delayed) / (n + 1);
+		if (n < md_frames(d, 2048))
+			c->mean_length++;
+	}
+	/* Lattice lookahead may delay publication while symbol evidence
+	 * advances. */
+	uint64_t previous_decode = c->decode_frame;
+	c->seg.step = frame;
+	md_segment_step(d, c, c->envelope < 1.3f, c->probability,
+			old_carrier && !c->carrier);
+	if (c->stats.learning && c->quiet == md_frames(d, 75))
+		md_stats_commit(d, c, NULL, 0, 1);
+	md_signal_state_step(d, c, previous_decode);
 }

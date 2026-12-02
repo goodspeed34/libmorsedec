@@ -168,7 +168,28 @@ Windowing splits the circular sample ring into two contiguous spans. SIMDe
 processes four real samples or four I/Q pairs per iteration, with unaligned
 loads and scalar tails for arbitrary ring positions and FFT lengths. Each
 sample still undergoes exactly one multiplication by the same window value.
-The FFT itself remains FFTW's responsibility.
+Input writes run in contiguous spans bounded by the ring and hop boundaries.
+After at least a full aperture of zero samples, the frontend sends zero power
+to the band manager without invoking FFTW. The band manager still receives a
+frame on every hop, including the silent tail used to flush the decoder.
+Known-zero spectra mark history rows silent and replay them from a shared,
+preallocated zero spectrum. The power, smoothing, ratio and peak arrays are
+cleared when entering the silent state, then remain zero while live channels
+continue processing each frame. The band manager computes its decay constants
+at configuration time. Where binary32 division is exact and the compiler
+cannot fuse the packed operations, SIMDe updates four power or ratio bins at a
+time. Other builds use the scalar expressions.
+When the aperture is silent and no channels are live, a long PCM chunk with an
+all-zero prefix can advance multiple hops at once. The skipped hops update
+history flags without copying zero rows and preserve merge-period noise,
+sample-ring position, frame count and partial-hop state. An all-zero
+external-spectrum frame uses the same silent handling; when no channels are
+live, it advances history and merge timing directly. FFT output power is
+extracted in contiguous spans, split at the wrap between negative and
+nonnegative I/Q bins.
+On supported x86 builds, SIMD also sanitizes four normalized PCM samples or I/Q
+pairs at a time. The finite-value check masks off the mantissa before comparing
+exponents, so malformed samples become zero before the clamp.
 
 ### Precision and IEEE-754 operations
 
@@ -266,6 +287,17 @@ running maximum, a 51-tick running minimum and exponential smoothing. Center
 amplitude minus shoulder-derived background gives prominence, capped at 200
 for threshold adaptation. A 71-tick average drives carrier hysteresis: enter
 above envelope 1.3 and remain above 1.0. A 141-tick peak hold reports strength.
+
+The delayed-observation history advances by circular index instead of copying
+its retained rows on every frame. The derived speed estimate is refreshed when
+duration statistics are initialized or re-estimated, avoiding repeated
+exponential calculations in the per-frame extractor.
+
+Known-zero spectrum frames are tagged in the shared history. After twice the
+141-tick strength window, a carrier-off channel with settled quiet hysteresis
+can reuse its stable zero-signal features. The short path still advances every
+filter, recomputes confidence and calls the WFST for each tick; it skips the
+repeated shape, logarithm and square-root calculations.
 
 Additional extrema and averaging filters build an adaptive keying threshold.
 Prominence delayed by 36 nominal ticks, about 382.5 ms, is compared with that
@@ -429,10 +461,22 @@ likelihood model.
 
 Each channel has two banks of 100 tokens and scratch for 400 candidates. Steps
 accept strictly increasing source ticks; sealed searches and duplicate/older
-ticks are ignored. Expansion reserves history capacity, refreshes duration tables
-and scores legal transitions. Candidates merge only when state, age, text-history
-reference, current character start and last mark agree. Different text histories
-can survive in the same physical WFST state.
+ticks are ignored. Expansion reserves history capacity and scores legal
+transitions. A duration-model update invalidates the per-channel age cache.
+Each requested age uses the survival values at its two adjacent half-frame
+boundaries. A token at a distant age can resume using just those two values.
+Acquisition merges candidates by state and age. After acquisition, candidates
+must also agree on text and have matching character timing within the merge
+tolerance.
+
+The search interns label sequences independently of their acoustic scores and
+timing. A sequence key combines the ID of its parent sequence with its final
+label. A candidate can form this key before allocating a history event, so
+merging and diversity ranking compare text with one integer comparison at any
+depth. Diversity visits eligible candidates in the same destination/text
+bucket and checks both fields to resolve collisions. The identity cache survives
+acoustic-only collection. The graph guarantees distinct outgoing destinations
+from each node, so expansion from a single token bypasses the merge table.
 
 The beam is measured in natural-log score units below the best candidate:
 
@@ -480,13 +524,25 @@ use 16 bits; the event and bucket capacities are unchanged. Text events record
 incremental acoustic scores, first/last mark frames, output labels, following-gap
 evidence and the post-label WFST state. Frame normalization never becomes an
 edge score: each token separately accumulates the score since its last label.
+Search reset starts a new history-pool generation in constant time. A fresh
+cursor lazily initializes each slot on first use; collection places reclaimed
+slots on a separate free list for reuse. Only occupied hash slots are removed.
+Event payload and rank scratch stay untouched; new entries and each bounded
+scratch range are written before they are read. History collection scans only
+through the highest slot allocated in the current generation. Initial slot
+order and recycled-slot order match the previous eager free-list setup, so this
+does not change search order.
 
 The common physical ancestor commits agreed run durations to STA. Text histories
 are instead projected into a per-channel DAG with at most **64 nodes, 128 edges
 and 26 emitted bytes**. Prosign pairs consume two bytes of this window. Paths
 join at equal source-time boundaries, post-label WFST states, symbol depths and
 byte depths. A mid-gap release also requires equal gap ages at a join. Nodes
-are sorted topologically before word rescoring. Parallel arcs
+are sorted topologically and following-gap probabilities are evaluated when a
+word rescore is needed. During projection, each mapped history prefix is reused
+by its descendants. If live text heads stay within a projection that fit the
+capacity limits, the decoder can skip rebuilding that projection until a
+common prefix, a new head, or a forced rescore requires it. Parallel arcs
 retain different labels, timing, boundary evidence or acoustic scores. Each
 terminal carries its unfinished acoustic suffix, keeping heads with different
 numbers of completed labels comparable.
@@ -644,10 +700,12 @@ state or enumeration disambiguates that sentinel from a valid −1 Hz I/Q offset
 ### Per-channel workers
 
 The optional backend uses pthreads, including winpthreads on MinGW. Thread
-budgets include the caller: zero selects the online CPU count automatically,
-one creates no workers, and larger values explicitly request parallel processing.
-Budgets are capped by channel capacity. `md_get_thread_count()` reports this
-resolved maximum, not current participation.
+budgets include the caller: zero selects automatic scheduling, one creates no
+workers, and larger values explicitly request parallel processing. Automatic
+mode stays serial below 32 runnable channels, then uses up to 2 participants
+for 32–63 channels, 4 for 64–127, and 8 for 128 or more. Online logical CPU
+count and configured channel capacity cap the budget.
+`md_get_thread_count()` reports this resolved maximum, not current participation.
 
 Automatic worker initialization failure cleans up partial state and falls back
 to serial. Explicit requests propagate errors. Without the backend, explicit
@@ -656,10 +714,11 @@ and joins them before releasing storage.
 
 FFT, band analysis, lifecycle updates and shared noise estimation run on the
 caller. A preallocated job list assigns complete channel pipelines to the caller
-and persistent workers. Automatic scheduling stays serial below four runnable
-channels; explicit scheduling can use two. Jobs are claimed through a mutex,
-only required workers are signaled, and each dispatch copies the caller's
-floating-point environment to workers.
+and persistent workers. Explicit scheduling can use two participants from two
+runnable channels. The dispatch mutex publishes the list and signals the
+required workers. Participants claim jobs with an atomic counter when the
+toolchain supports it and use the mutex otherwise.
+Each dispatch copies the caller's floating-point environment to workers.
 
 Each job advances at most four historical frames through signal extraction,
 WFST, statistics, words and messages. Acquisition can additionally replay up to
@@ -680,6 +739,7 @@ hard real-time deadline guarantee.
 | Candidate scratch per channel | 400 records |
 | Acoustic/text event pool per channel | 4,096 entries including root |
 | History/candidate hash tables per channel | 8,192 / 1,024 slots |
+| Text identity cache per channel | 4,096 entries and 8,192 hash slots |
 | Duration tables per channel | Five classes through age 2,048, continuation and termination |
 | Acquisition ring per channel | 4,096 probability/flag pairs |
 | Character lattice per channel | 64 nodes, 128 edges, 26 emitted bytes |
@@ -697,13 +757,12 @@ and traceback scratch are embedded in the channel. No streaming allocation is
 needed. Inactive slots retain their initialization-time allocations. Shared
 topology, frontend storage, worker resources and allocator overhead are outside
 the per-channel state-payload budget. On the current 64-bit build, a channel
-uses 414,984 bytes including its 618 word states and index slots, leaving
-109,304 bytes below the cap. The SIMD score bank accounts for 1,600 bytes
-over the preceding float implementation (413,384 bytes). The preceding double
-implementation used 523,152 bytes.
+uses 464,152 bytes including its 618 word states and index slots, leaving
+60,136 bytes below the cap. The text identity cache uses 48 KiB of that payload.
 
 For `B` retained bins and `R` history frames, spectral history uses `4*B*R`
-bytes. Power, smoothing, ratio and peak arrays add approximately `13*B` bytes.
+bytes. Power, smoothing, ratio, peak and zero-spectrum arrays add approximately
+`17*B` bytes; silent-history flags add `R` bytes.
 Frontend arrays use approximately `16*N+8` bytes for audio or `28*N` for I/Q,
 excluding FFTW plan internals and allocator overhead. Word topology and worker
 storage are additional handle-owned allocations.
@@ -745,3 +804,34 @@ and forced prefix decisions after bounded lattice/beam pruning. Jitter, impulses
 and handoffs can still cause errors. Acquisition replay, long-gap alternatives and worker
 scheduling affect latency. Word interpretation remains downstream of acoustic
 search, and fixed channel storage limits suitability for small-memory systems.
+
+## Release comparison
+
+The production WFST path was compared with the `v0.2.0` release tag using the
+same generated mono WAV corpus and matched benchmark adapters. On 936 generated
+cases spanning 15–40 WPM, the release had 5,027 character errors out of 42,120
+characters (11.93% pooled CER); the current decoder had 657 errors (1.56%). The
+current decoder had fewer errors in 768 cases, more in two, and tied in 166.
+This is a large aggregate accuracy improvement, with two known per-case
+regressions.
+
+| Input | `v0.2.0` median | Current median | Speedup |
+| --- | ---: | ---: | ---: |
+| Clean mono WAV | 39.612 ms | 26.274 ms | 1.51× |
+| Noisy mono WAV | 16.726 ms | 10.874 ms | 1.54× |
+| Overlapping-carrier mono WAV | 16.720 ms | 9.889 ms | 1.69× |
+| One mono stream with 32 carriers, one worker | 107.912 ms | 62.186 ms | 1.74× |
+| One mono stream with 32 carriers, automatic workers | 107.912 ms | 57.356 ms | 1.88× |
+
+The 32-carrier case processed 1,200 hops per repetition, with five repetitions
+per process run and seven alternating runs per build. It had 32 active channels
+and no deadline misses. Automatic mode used two workers and spent 80.962 ms of
+CPU versus 107.811 ms for the release baseline; the single-worker current build
+spent 62.123 ms of CPU. This throughput case measures scheduling and output
+agreement; its output digest differs from the release and is not an accuracy
+check. The generated-message corpus supplies the accuracy comparison above.
+
+The clean, noisy and overlap medians use 45 measured decode samples per input.
+Corpus reports and raw run artifacts are generated under ignored
+`build-fast/v020-*` paths. Reproduce the tag comparison with the commands in
+[`benchmarks/README.md`](../benchmarks/README.md#comparing-with-the-v020-release-tag).

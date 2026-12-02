@@ -55,6 +55,7 @@ struct md_element {
 };
 struct md_statistics {
 	double mean[5], prior_mean[5], variance[5], covariance[5][5];
+	double speed;
 	struct md_element window[14];
 	int count, learning, dirty, trained;
 	int acquisition_marks, acquisition_elements;
@@ -65,11 +66,11 @@ struct md_segment {
 	uint64_t step;
 };
 struct md_node {
-	int selector, code, kind, parent, outgoing;
+	int selector, code, kind, parent, outgoing, incoming;
 	float weight;
 };
 struct md_edge {
-	int from, to, next;
+	int from, to, next, next_incoming;
 	float weight;
 };
 struct md_model {
@@ -143,6 +144,7 @@ struct md_lattice_work {
 	struct md_lattice_hyp scratch[MD_LATTICE_WORD_BEAM];
 	float closure[MD_WORD_SELECTORS];
 	uint16_t history_nodes[MD_WFST_HISTORY];
+	uint16_t mapped_history[MD_LATTICE_MAX_EDGES];
 	uint16_t node_history[MD_LATTICE_MAX_NODES];
 	struct md_lattice_node sorted_nodes[MD_LATTICE_MAX_NODES];
 	uint16_t node_order[MD_LATTICE_MAX_NODES];
@@ -163,9 +165,11 @@ struct md_channel {
 	int used, bin, state, age, last_signal, pinned, changed;
 	float offset, floor, envelope, strength, probability, square, power;
 	int mean_length, carrier, quiet;
+	unsigned int silent_run;
 	struct md_filter floor_max, floor_min, env_avg, peak_hold;
 	struct md_filter max_short, thr_avg, thr_min;
 	float memory[MD_TIME_MAX][8];
+	unsigned int memory_pos;
 	struct md_statistics stats;
 	struct md_segment seg;
 	struct md_wfst_decoder wfst;
@@ -185,22 +189,25 @@ struct morsedec_decoder {
 	struct morsedec_config config;
 	struct morsedec_geometry geometry;
 	int first_bin, bins, history_size, warmup, merge_period;
+	int silent_channel_limit;
 	double tick_scale;
+	float band_decay, peak_decay, floor_decay;
 	uint64_t frames, next_id;
 	int mode, flushed, iq;
-	size_t sample_pos, hop_fill;
+	size_t sample_pos, hop_fill, silent_samples;
 	float *audio, *window, *fft_input;
 	float *quadrature;
 	fftwf_complex *fft_iq;
 	fftwf_complex *fft_output;
 	fftwf_plan plan;
-	float *power, *smooth, *ratio, *history;
+	float *power, *smooth, *ratio, *history, *zero_spectrum;
+	unsigned char *history_silent;
 	unsigned char *peaks;
 	struct md_channel *channels;
 	struct md_channel **order, **jobs, *current;
 	struct md_parallel *parallel;
 	size_t thread_count;
-	int parallel_auto;
+	int parallel_auto, band_silent;
 	size_t count;
 	float noise;
 	struct md_model *model;
@@ -289,6 +296,8 @@ float md_average(struct md_filter *f, float x);
 int md_frontend_init(struct morsedec_decoder *d);
 void md_frontend_frame(struct morsedec_decoder *d);
 void md_band_frame(struct morsedec_decoder *d, const float *spectrum);
+void md_band_silence(struct morsedec_decoder *d);
+void md_band_idle(struct morsedec_decoder *d, uint64_t frames);
 void md_band_select(struct morsedec_decoder *d);
 void md_channel_replay(const struct morsedec_decoder *d, struct md_channel *c);
 int md_parallel_init(struct morsedec_decoder *d, size_t threads);
@@ -297,11 +306,12 @@ void md_parallel_run(struct morsedec_decoder *d, size_t count);
 struct md_channel *md_channel_new(struct morsedec_decoder *d, int bin);
 void md_channel_init(struct morsedec_decoder *d, struct md_channel *c, int bin);
 void md_signal_frame(const struct morsedec_decoder *d, struct md_channel *c,
-		     const float *spectrum, uint64_t frame);
+		     const float *spectrum, uint64_t frame, int silent);
 void md_segment_init(const struct morsedec_decoder *d, struct md_channel *c);
 void md_segment_step(const struct morsedec_decoder *d, struct md_channel *c,
 		     int bit, float probability, int drop);
 int md_wfst_graph_valid(void);
+void md_wfst_durations(const struct morsedec_decoder *d, struct md_channel *c);
 void md_wfst_prepare_duration(const struct morsedec_decoder *d,
 			      struct md_channel *c, int kind, unsigned int age);
 void md_wfst_init(const struct morsedec_decoder *d, struct md_channel *c);

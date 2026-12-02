@@ -33,6 +33,22 @@ meson compile -C build format-check
 meson install -C build
 ```
 
+For workload-specific release builds, Meson supports profile-guided
+optimization. Train with representative recordings and channel counts, then
+rebuild with the collected profile:
+
+```sh
+meson setup build-pgo --buildtype=release -Db_pgo=generate
+meson compile -C build-pgo
+# Run representative inputs through the instrumented build-pgo executable.
+meson configure build-pgo -Db_pgo=use
+meson compile -C build-pgo
+```
+
+The resulting profile favors the workloads used during training. Re-run the
+accuracy checks and benchmark other sample rates and carrier counts before
+shipping it.
+
 On Windows, build from an MSYS2 **MINGW64** shell with the `mingw-w64-x86_64-*`
 packages. Use `-Dwerror=true` to turn warnings into errors.
 
@@ -146,9 +162,10 @@ attaches to the console and needs a real one rather than a pipe.
 
 All decoder tools accept `-p N`: `0` (default) selects automatic per-channel
 parallelism, `1` creates no workers, and larger values set a maximum participant
-count including the caller. Automatic mode uses the online logical CPU count,
-capped by channel capacity, and stays serial below four runnable channels. FFT
-and band management remain serial. Worker wakeups can increase CPU use on small
+count including the caller. Automatic mode stays serial below 32 runnable
+channels, then uses up to 2 participants for 32–63, 4 for 64–127, and 8 for
+128 or more, capped by online logical CPU count and channel capacity. FFT and
+band management remain serial. Worker wakeups can increase CPU use for small
 workloads; compare `-p 1` and `-p 4` on representative captures.
 
 ## C API

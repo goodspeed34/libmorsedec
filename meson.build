@@ -33,6 +33,15 @@ if not parallel.disabled()
   if have_parallel
     cargs += '-DMD_PARALLEL'
     thread_deps += threads
+    if cc.links('''
+      #include <stdatomic.h>
+      static atomic_size_t next;
+      int main(void) {
+        return atomic_fetch_add_explicit(&next, 1, memory_order_relaxed) != 0;
+      }
+    ''', name: 'atomic channel job counter')
+      cargs += '-DMD_PARALLEL_ATOMIC'
+    endif
   elif parallel.enabled()
     error('Parallel processing requires pthreads (winpthreads on MinGW)')
   endif
@@ -104,7 +113,7 @@ if formatter.found()
     'tools/morsedec-audio.c', 'tools/morsedec-live.c', 'tools/morsedec-iqlive.c',
     'tools/live-common.c', 'tools/audio-common.c', 'tools/tui.c',
     'tools/audio-common.h', 'tools/tui.h', 'examples/decode.c',
-    'benchmarks/check-parallel.c', 'benchmarks/check-patterns.c', 'benchmarks/check-wfst.c', 'benchmarks/parallel-speed.c', 'benchmarks/speed.c')
+    'benchmarks/check-parallel.c', 'benchmarks/check-patterns.c', 'benchmarks/check-wfst.c', 'benchmarks/parallel-speed.c', 'benchmarks/speed.c', 'benchmarks/snapshot.c', 'benchmarks/wfst-speed-dump.c')
   run_target('format', command: [formatter, '-i', format_files])
   run_target('format-check', command: [formatter, '--dry-run', '--Werror', format_files])
 endif
@@ -136,6 +145,14 @@ test('parallel', parallel_check, timeout: 120)
 
 executable('parallel-speed', 'benchmarks/parallel-speed.c',
   dependencies: [morsedec_dep, math], build_by_default: false)
+if sndfile.found()
+  executable('speed', 'benchmarks/speed.c',
+    dependencies: [morsedec_dep, sndfile, math], build_by_default: false)
+  executable('snapshot', 'benchmarks/snapshot.c',
+    dependencies: [morsedec_dep, sndfile, math], build_by_default: false)
+  executable('wfst-speed-dump', 'benchmarks/wfst-speed-dump.c',
+    dependencies: [morsedec_dep, sndfile, math], build_by_default: false)
+endif
 
 allocation_args = []
 allocation_links = []

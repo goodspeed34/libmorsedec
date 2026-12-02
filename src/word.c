@@ -38,6 +38,7 @@ static int node(struct md_model *m, int selector, int code)
 	m->nodes[i].code = code;
 	m->nodes[i].kind = m->kind;
 	m->nodes[i].outgoing = -1;
+	m->nodes[i].incoming = -1;
 	return i;
 }
 
@@ -49,8 +50,10 @@ static void edge(struct md_model *m, int from, int to, float weight)
 		return;
 	}
 	m->edge_count++;
-	m->edges[e] =
-	    (struct md_edge){from, to, m->nodes[from].outgoing, weight};
+	m->edges[e] = (struct md_edge){.from = from,
+				       .to = to,
+				       .next = m->nodes[from].outgoing,
+				       .weight = weight};
 	m->nodes[from].outgoing = e;
 }
 
@@ -200,6 +203,15 @@ int md_model_init(struct md_model *m)
 				m->nodes[link->to].weight = link->weight;
 		}
 	}
+	/* Visit incoming epsilon arcs in insertion order to preserve ties. */
+	for (int p = m->edge_count - 1; p >= 0; p--) {
+		struct md_edge *link = &m->edges[p];
+		struct md_node *target = &m->nodes[link->to];
+		if (target->selector) {
+			link->next_incoming = target->incoming;
+			target->incoming = p;
+		}
+	}
 	return !m->failed;
 }
 
@@ -271,16 +283,14 @@ void md_word_feed(const struct morsedec_decoder *d, struct md_channel *c,
 	}
 	/* Selector creation order is a topological order of the epsilon graph;
 	 * root comes last to close each possible word. */
-	for (int k = 1; k <= m->count; k++) {
-		int target = k == m->count ? 0 : k;
+	for (int k = 1; k <= m->selector_count; k++) {
+		int target = k == m->selector_count ? 0 : m->selectors[k];
 		struct md_word_state best = {MD_NEG, 0, 0};
-		if (!m->nodes[target].selector)
-			continue;
-		for (int p = 0; p < m->edge_count; p++) {
+		for (int p = m->nodes[target].incoming; p >= 0;
+		     p = m->edges[p].next_incoming) {
 			const struct md_edge *link = &m->edges[p];
-			if (link->to == target &&
-			    w->states[link->from].score + link->weight >
-				best.score) {
+			if (w->states[link->from].score + link->weight >
+			    best.score) {
 				best = w->states[link->from];
 				best.score += link->weight;
 			}
@@ -318,11 +328,12 @@ void md_word_feed(const struct morsedec_decoder *d, struct md_channel *c,
 				repeat = 0;
 		if (repeat) {
 			float top = -10000;
-			for (int p = 0; p < m->edge_count; p++) {
+			for (int p = m->nodes[0].incoming; p >= 0;
+			     p = m->edges[p].next_incoming) {
 				const struct md_edge *link = &m->edges[p];
 				struct md_word_state st = w->states[link->from];
-				if (link->to == 0 && st.length == repeat &&
-				    st.kind != 2 && st.kind != 3 &&
+				if (st.length == repeat && st.kind != 2 &&
+				    st.kind != 3 &&
 				    st.score + link->weight > top) {
 					top = st.score + link->weight;
 					w->saved = link->from;
