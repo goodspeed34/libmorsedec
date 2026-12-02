@@ -509,10 +509,12 @@ Rank selection keeps at most 100 candidates. Stable insertion handles expansion
 from a single token, lists of at most two candidates, and acquisition lists of
 at most eight candidates. A diversity penalty cannot change the pick order of a
 two-candidate list, and acquisition skips diversity. Larger lists use heaps and
-a channel-owned 400-float score bank. A group with one remaining candidate can
-leave the heap immediately. Otherwise the heap updates the group's priority
-once after rescanning its remaining candidates. Equal scores keep the earliest
-candidate. All scans remain bounded by 400 candidates and 100 selections.
+a channel-owned 400-float score bank. Only candidates that pass the score cutoff
+enter diversity groups. A group with one remaining candidate can leave the heap
+immediately. Otherwise the heap updates the group's priority once after
+rescanning its remaining candidates in their original order. Equal scores keep
+the earliest candidate. All scans remain bounded by 400 candidates and 100
+selections.
 
 SIMDe is a private, vendored header dependency, pinned to v0.8.2. The normal
 build adds no architecture flags or runtime dispatch: SIMDe uses the compiler's

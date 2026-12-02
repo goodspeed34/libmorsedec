@@ -1158,7 +1158,7 @@ static int md_wfst_rank(const struct morsedec_decoder *d, struct md_channel *c,
 	uint16_t group_best_index[MD_WFST_CANDIDATES];
 	float group_best[MD_WFST_CANDIDATES];
 	int diversity = !w->acquisition_active && w->count > 1;
-	int group_count = 0, heap_count = 0;
+	int eligible_count = 0, group_count = 0, heap_count = 0;
 	float_t normal = best - (w->acquisition_active ? MD_WFST_BEAM_NORMAL
 						       : MD_WFST_BEAM_WIDE);
 	float_t clear = best - MD_WFST_BEAM_CLEAR;
@@ -1172,10 +1172,12 @@ static int md_wfst_rank(const struct morsedec_decoder *d, struct md_channel *c,
 				  MD_WFST_MARK_NODE
 			? clear
 			: normal;
-		w->rank_values[i] = t->accumulated_score < limit
-					? MD_NEG
-					: t->accumulated_score;
-		if (diversity) {
+		float score = t->accumulated_score < limit
+				  ? MD_NEG
+				  : t->accumulated_score;
+		w->rank_values[i] = score;
+		if (diversity && score > MD_NEG) {
+			eligible_count++;
 			uint32_t hash =
 			    (t->text_key ^ (t->current_node_id * 2053u)) *
 			    UINT32_C(2654435761);
@@ -1187,35 +1189,30 @@ static int md_wfst_rank(const struct morsedec_decoder *d, struct md_channel *c,
 				group = (uint16_t)(++group_count);
 				group_map[hash_slot] = group;
 				head[group - 1] = -1;
-				group_best[group - 1] = MD_NEG;
-				group_best_index[group - 1] = UINT16_MAX;
-			}
-			groups[i] = group - 1;
-			if (w->rank_values[i] > MD_NEG &&
-			    (w->rank_values[i] > group_best[group - 1] ||
-			     (w->rank_values[i] == group_best[group - 1] &&
-			      i < group_best_index[group - 1]))) {
-				group_best[group - 1] = w->rank_values[i];
+				group_best[group - 1] = score;
+				group_best_index[group - 1] = (uint16_t)i;
+			} else if (score > group_best[group - 1]) {
+				group_best[group - 1] = score;
 				group_best_index[group - 1] = (uint16_t)i;
 			}
+			groups[i] = group - 1;
 		}
 	}
 	/* If diversity cannot change membership, extract the stable top beam
 	 * directly. This covers acquisition and frames with no shared groups.
 	 */
-	if (!diversity || group_count == w->candidate_count)
+	if (!diversity || group_count == eligible_count)
 		return md_wfst_rank_top(w);
 	/* Keep eligible candidates in original order within each bucket.
 	 * Diversity compares destination and text to handle hash collisions. */
 	for (int i = w->candidate_count - 1; i >= 0; i--) {
-		if (w->rank_values[i] <= MD_NEG)
-			continue;
-		next[i] = head[groups[i]];
-		head[groups[i]] = i;
+		if (w->rank_values[i] > MD_NEG) {
+			next[i] = head[groups[i]];
+			head[groups[i]] = i;
+		}
 	}
-	for (int group = 0; group < group_count; group++)
-		if (group_best_index[group] != UINT16_MAX)
-			group_heap[heap_count++] = (uint16_t)group;
+	for (; heap_count < group_count; heap_count++)
+		group_heap[heap_count] = (uint16_t)heap_count;
 	for (int pos = heap_count / 2 - 1; pos >= 0; pos--)
 		md_wfst_group_heap_down(group_heap, heap_count, pos, group_best,
 					group_best_index);
@@ -1277,10 +1274,9 @@ static int md_wfst_rank(const struct morsedec_decoder *d, struct md_channel *c,
 					w->rank_values[i] -=
 					    MD_WFST_DIVERSITY_COST;
 			}
-			if (w->rank_values[i] > MD_NEG &&
-			    (w->rank_values[i] > group_best[group] ||
-			     (w->rank_values[i] == group_best[group] &&
-			      i < group_best_index[group]))) {
+			/* The linked list is in candidate order, so ties
+			 * keep the first candidate seen. */
+			if (w->rank_values[i] > group_best[group]) {
 				group_best[group] = w->rank_values[i];
 				group_best_index[group] = (uint16_t)i;
 			}
