@@ -164,6 +164,22 @@ static void md_signal_state_step(const struct morsedec_decoder *d,
 	}
 }
 
+static inline float md_signal_amplitude_probability(float envelope,
+						    float prominence,
+						    float threshold)
+{
+	/* Short marks can be visible before the slow carrier detector locks.
+	 * Allow them through at a lower envelope, with the same tonal cap. */
+	if (envelope >= .85f) {
+		float input = md_max(0.3f, prominence) - threshold;
+		input = input > 5    ? 0.9999f
+			: input < -5 ? -0.9999f
+				     : tanhf(input);
+		return 0.5f * input + 0.5f;
+	}
+	return .003f;
+}
+
 static void md_signal_idle_step(const struct morsedec_decoder *d,
 				struct md_channel *c, const float *s,
 				float *current, uint64_t frame, int delay_12,
@@ -207,10 +223,8 @@ static void md_signal_idle_step(const struct morsedec_decoder *d,
 	v = md_max(md_extreme(&c->thr_min, input, 0),
 		   md_signal_history(c, (unsigned int)threshold_delay)[4]);
 	current[6] = v;
-	input =
-	    md_max(0.3f, md_signal_history(c, (unsigned int)key_delay)[1]) - v;
-	input = input > 5 ? 0.9999f : input < -5 ? -0.9999f : tanhf(input);
-	c->probability = c->carrier ? 0.5f * input + 0.5f : 0.003f;
+	c->probability = md_signal_amplitude_probability(
+	    c->envelope, md_signal_history(c, (unsigned int)key_delay)[1], v);
 	{
 		float contrast =
 		    md_signal_history(c, (unsigned int)key_delay)[3];
@@ -310,7 +324,7 @@ void md_signal_frame(const struct morsedec_decoder *d, struct md_channel *c,
 	/* Bound threshold adaptation on nearly noiseless signals. Otherwise
 	 * tiny floor estimates give long marks enough leverage to hide the
 	 * following shorter marks, despite their ample absolute SNR. */
-	prom = md_min(prom, 200);
+	prom = md_min(prom, 140);
 
 	/* Delay taps and filter lengths are expressed in physical time. */
 	current[0] = amp;
@@ -342,9 +356,8 @@ void md_signal_frame(const struct morsedec_decoder *d, struct md_channel *c,
 	v = md_max(md_extreme(&c->thr_min, input, 0),
 		   md_signal_history(c, threshold_delay)[4]);
 	current[6] = v;
-	input = md_max(0.3f, md_signal_history(c, key_delay)[1]) - v;
-	input = input > 5 ? 0.9999f : input < -5 ? -0.9999f : tanhf(input);
-	c->probability = c->carrier ? 0.5f * input + 0.5f : 0.003f;
+	c->probability = md_signal_amplitude_probability(
+	    c->envelope, md_signal_history(c, key_delay)[1], v);
 	{
 		/* Use the same delayed time as the keying observation. A high
 		 * amplitude alone is insufficient evidence of a tonal mark. */

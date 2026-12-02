@@ -292,6 +292,41 @@ void md_stats_release(const struct morsedec_decoder *d, struct md_channel *c)
 	}
 }
 
+/* Compare the first few clear runs against a shared dot period. Requiring
+ * both mark lengths and a short gap keeps uniformly keyed runs ambiguous. */
+static void md_stats_seed_timing(const struct morsedec_decoder *d,
+				 struct md_statistics *s)
+{
+	int shortest = INT_MAX, longest = 0, gap = INT_MAX;
+	for (int i = 0; i < s->count; i++) {
+		const struct md_element *e = &s->window[i];
+		if (e->low)
+			return;
+		int duration = e->duration;
+		if (duration < 0) {
+			if (-duration < gap)
+				gap = -duration;
+		} else {
+			if (duration < shortest)
+				shortest = duration;
+			if (duration > longest)
+				longest = duration;
+		}
+	}
+	if (longest < 2.5 * shortest || longest > 3.7 * shortest ||
+	    gap < .65 * shortest || gap > 1.6 * shortest)
+		return;
+	double dot = (shortest + longest / 3.0 + gap) / 3.0;
+	double shift = log(dot * d->tick_scale) - initial_mean[0];
+	/* A small window is too noisy to improve a nearby default tempo. */
+	if (fabs(shift) < .4)
+		return;
+	for (int i = 0; i < 5; i++)
+		s->mean[i] = s->prior_mean[i] = initial_mean[i] + shift;
+	s->speed = md_speed(s);
+	s->dirty = s->acquisition_seeded = 1;
+}
+
 void md_stats_observe(const struct morsedec_decoder *d, struct md_channel *c,
 		      const struct md_element *element)
 {
@@ -308,6 +343,9 @@ void md_stats_observe(const struct morsedec_decoder *d, struct md_channel *c,
 	if (!s->count ||
 	    (s->window[s->count - 1].duration > 0) != (element->duration > 0))
 		s->window[s->count++] = *element;
+	if (s->learning && !s->acquisition_seeded && !d->config.initial_wpm &&
+	    element->duration > 0 && s->count >= 3 && s->count <= 7)
+		md_stats_seed_timing(d, s);
 	if (s->count == 14) {
 		reestimate(s, d->tick_scale);
 		s->speed = md_speed(s);

@@ -759,7 +759,8 @@ void md_wfst_check_convergence(const struct morsedec_decoder *d,
 			const struct md_wfst_event *e =
 			    &w->history[w->trace[--count]].event;
 			if (w->replaying) {
-				if (e->ordinal > c->stats.committed_end)
+				if (!w->acquisition_active &&
+				    e->ordinal > c->stats.committed_end)
 					c->stats.committed_end = e->ordinal;
 				continue;
 			}
@@ -958,11 +959,9 @@ static int md_wfst_near(uint64_t a, uint64_t b, uint64_t tolerance)
 	       (tolerance && difference >= UINT64_C(0) - tolerance);
 }
 
-/* A single WFST token emits at most MD_WFST_DEGREE candidates. Rank those
- * directly without allocating the large temporary grouping arrays used by
- * the multi-token diversity pass. Stable insertion keeps equal-score order.
- */
-static int md_wfst_rank_single(struct md_channel *c, float best, int narrow)
+/* Stable insertion ranks short lists that fit in the beam and need no
+ * diversity reordering. Equal scores retain expansion order. */
+static int md_wfst_rank_direct(struct md_channel *c, float best, int narrow)
 {
 	struct md_wfst_decoder *w = &c->wfst;
 	float_t normal = best - (w->acquisition_active ? MD_WFST_BEAM_NORMAL
@@ -1106,22 +1105,6 @@ static void md_wfst_group_heap_down(uint16_t *heap, int count, int pos,
 	}
 }
 
-static void md_wfst_group_heap_up(uint16_t *heap, int pos,
-				  const float *group_best,
-				  const uint16_t *group_best_index)
-{
-	while (pos) {
-		int parent = (pos - 1) / 2;
-		if (!md_wfst_group_better(group_best, group_best_index,
-					  heap[pos], heap[parent]))
-			break;
-		uint16_t swap = heap[pos];
-		heap[pos] = heap[parent];
-		heap[parent] = swap;
-		pos = parent;
-	}
-}
-
 /* Greedy rank pruning preserves the raw acoustic score. Only selection scores
  * pay a diversity cost for nearby duration variants of the same label history.
  */
@@ -1186,13 +1169,11 @@ static int md_wfst_rank(const struct morsedec_decoder *d, struct md_channel *c,
 		return md_wfst_rank_top(w);
 	/* Keep eligible candidates in original order within each bucket.
 	 * Diversity compares destination and text to handle hash collisions. */
-	if (diversity) {
-		for (int i = w->candidate_count - 1; i >= 0; i--) {
-			if (w->rank_values[i] <= MD_NEG)
-				continue;
-			next[i] = head[groups[i]];
-			head[groups[i]] = i;
-		}
+	for (int i = w->candidate_count - 1; i >= 0; i--) {
+		if (w->rank_values[i] <= MD_NEG)
+			continue;
+		next[i] = head[groups[i]];
+		head[groups[i]] = i;
 	}
 	for (int group = 0; group < group_count; group++)
 		if (group_best_index[group] != UINT16_MAX)
@@ -1206,15 +1187,14 @@ static int md_wfst_rank(const struct morsedec_decoder *d, struct md_channel *c,
 			break;
 		uint16_t group = group_heap[0];
 		int chosen = group_best_index[group];
-		heap_count--;
-		if (heap_count) {
-			group_heap[0] = group_heap[heap_count];
+		w->selected[count] = (uint16_t)chosen;
+		if (head[group] == chosen && next[chosen] < 0) {
+			group_heap[0] = group_heap[--heap_count];
 			md_wfst_group_heap_down(group_heap, heap_count, 0,
 						group_best, group_best_index);
+			continue;
 		}
-		w->selected[count] = (uint16_t)chosen;
-		struct md_wfst_candidate *picked = &w->candidates[chosen];
-		w->rank_values[chosen] = MD_NEG;
+		const struct md_wfst_candidate *picked = &w->candidates[chosen];
 		const struct md_token *source =
 		    &w->tokens[w->bank][picked->source];
 		uint64_t age_low = picked->frame_age > tolerance
@@ -1236,7 +1216,13 @@ static int md_wfst_rank(const struct morsedec_decoder *d, struct md_channel *c,
 					 : source->mark_tick + tolerance;
 		group_best[group] = MD_NEG;
 		group_best_index[group] = UINT16_MAX;
-		for (int i = head[group]; i >= 0; i = next[i]) {
+		for (int *link = &head[group]; *link >= 0;) {
+			int i = *link;
+			if (i == chosen) {
+				*link = next[i];
+				continue;
+			}
+			link = &next[i];
 			const struct md_wfst_candidate *other =
 			    &w->candidates[i];
 			if (w->rank_values[i] > MD_NEG / 2 &&
@@ -1261,12 +1247,11 @@ static int md_wfst_rank(const struct morsedec_decoder *d, struct md_channel *c,
 				group_best_index[group] = (uint16_t)i;
 			}
 		}
-		if (group_best_index[group] != UINT16_MAX) {
-			group_heap[heap_count] = group;
-			md_wfst_group_heap_up(group_heap, heap_count,
-					      group_best, group_best_index);
-			heap_count++;
-		}
+		/* A group's priority can only decrease after selection. */
+		if (group_best_index[group] == UINT16_MAX)
+			group_heap[0] = group_heap[--heap_count];
+		md_wfst_group_heap_down(group_heap, heap_count, 0, group_best,
+					group_best_index);
 	}
 	return count;
 }
@@ -1446,7 +1431,12 @@ static void md_wfst_step(const struct morsedec_decoder *d, struct md_channel *c,
 			md_wfst_candidate_add(w, &candidate, merge_tolerance);
 		}
 	}
-	int count = single ? md_wfst_rank_single(c, best, narrow)
+	/* With at most two candidates, any diversity penalty would only
+	 * change the score of the last pick. Acquisition skips it altogether.
+	 */
+	int direct = single || w->candidate_count <= 2 ||
+		     (w->acquisition_active && w->candidate_count <= 8);
+	int count = direct ? md_wfst_rank_direct(c, best, narrow)
 			   : md_wfst_rank(d, c, best, narrow);
 	for (int i = 0; i < count; i++) {
 		struct md_wfst_candidate *candidate =
@@ -1475,7 +1465,7 @@ static void md_wfst_step(const struct morsedec_decoder *d, struct md_channel *c,
 	/* Diversity affects membership, but recovery needs acoustic ordering.
 	 * Rank already emits that order when diversity is disabled.
 	 */
-	if (!single && !w->acquisition_active)
+	if (!direct && !w->acquisition_active)
 		md_wfst_order(w, !w->bank, count);
 	w->bank = !w->bank;
 	w->count = count;
@@ -1497,10 +1487,10 @@ static void md_wfst_step(const struct morsedec_decoder *d, struct md_channel *c,
  * priors must not irreversibly label the first characters before calibration.
  */
 static void md_wfst_replay(const struct morsedec_decoder *d,
-			   struct md_channel *c)
+			   struct md_channel *c, int acquiring)
 {
 	struct md_wfst_decoder *w = &c->wfst;
-	w->acquisition_active = 0;
+	w->acquisition_active = acquiring;
 	w->replaying = 1;
 	w->acquisition_replays++;
 	md_wfst_reset_search(w);
@@ -1514,7 +1504,8 @@ static void md_wfst_replay(const struct morsedec_decoder *d,
 			     w->acquisition_low[index]);
 	}
 	w->replaying = 0;
-	w->acquisition_count = w->acquisition_head = 0;
+	if (!acquiring)
+		w->acquisition_count = w->acquisition_head = 0;
 }
 
 void md_wfst_advance(const struct morsedec_decoder *d, struct md_channel *c,
@@ -1524,7 +1515,7 @@ void md_wfst_advance(const struct morsedec_decoder *d, struct md_channel *c,
 	if (w->sealed || current_tick <= w->tick)
 		return;
 	if (w->acquisition_active && !c->stats.learning)
-		md_wfst_replay(d, c);
+		md_wfst_replay(d, c, 0);
 	if (w->acquisition_active) {
 		if (w->acquisition_count &&
 		    current_tick != w->acquisition_start + w->acquisition_count)
@@ -1562,7 +1553,10 @@ void md_wfst_advance(const struct morsedec_decoder *d, struct md_channel *c,
 		}
 	}
 	if (w->acquisition_active && !c->stats.learning)
-		md_wfst_replay(d, c);
+		md_wfst_replay(d, c, 0);
+	else if (w->acquisition_active && c->stats.acquisition_seeded &&
+		 !w->acquisition_replays)
+		md_wfst_replay(d, c, 1);
 }
 
 static void md_wfst_preview_event(const struct morsedec_decoder *d,
@@ -1636,7 +1630,7 @@ void md_wfst_flush(const struct morsedec_decoder *d, struct md_channel *c)
 	c->preview.count = 0;
 	md_stats_release(d, c);
 	if (w->acquisition_active)
-		md_wfst_replay(d, c);
+		md_wfst_replay(d, c, 0);
 	md_wfst_reserve(d, c);
 	if (c->stats.dirty)
 		md_wfst_durations(d, c);

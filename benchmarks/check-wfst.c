@@ -485,7 +485,8 @@ static void md_acquisition_check(void)
 		md_wfst_flush(d, d->current);
 		md_allocation_guard = 0;
 		md_text_check(d, text);
-		assert(d->current->wfst.acquisition_replays == 1);
+		assert(d->current->wfst.acquisition_replays ==
+		       1u + d->current->stats.acquisition_seeded);
 		assert(!d->current->wfst.forced_decisions);
 		md_delete(d);
 	}
@@ -551,6 +552,68 @@ static void md_audio_check(uint32_t rate, const char *text)
 	assert(md_flush(d));
 	md_allocation_guard = 0;
 	md_text_check(d, text);
+	md_delete(d);
+}
+
+static void md_slow_start_check(void)
+{
+	enum { LEAD = 8000, DOT = 800, HOP = 85, DEADLINE = LEAD + 17 * DOT };
+	struct morsedec_config config;
+	md_config_init(&config);
+	config.sample_rate = 8000;
+	morsedec_decoder_t *d = md_new_with_threads(&config, 1);
+	assert(d);
+
+	/* CQ at 12 WPM, with a 550 Hz tone between FFT bins. */
+	const int marks[][2] = {{0, 3},	  {4, 5},   {6, 9},   {10, 11},
+				{14, 17}, {18, 21}, {22, 23}, {24, 27}};
+	for (int offset = 0; offset < 40000; offset += HOP) {
+		int16_t samples[HOP];
+		for (int i = 0; i < HOP; i++) {
+			int n = offset + i;
+			int mark = 0;
+			for (size_t j = 0; j < sizeof(marks) / sizeof(*marks);
+			     j++)
+				mark |= n >= LEAD + DOT * marks[j][0] &&
+					n < LEAD + DOT * marks[j][1];
+			samples[i] = mark ? (int16_t)lrint(
+						9830 * cos(2 * MD_PI * 550 * n /
+							   config.sample_rate))
+					  : 0;
+		}
+		md_allocation_guard = 1;
+		assert(md_process_s16(d, samples, HOP));
+		md_allocation_guard = 0;
+		if (offset < DEADLINE && offset + HOP >= DEADLINE) {
+			md_text_check(d, "C");
+			assert(d->current->stats.acquisition_seeded);
+		}
+	}
+	assert(md_flush(d));
+	md_text_check(d, "CQ");
+	md_delete(d);
+}
+
+static void md_weak_onset_check(void)
+{
+	struct morsedec_decoder *d = md_direct(8000, 85);
+	struct md_channel *c = d->current;
+	float spectrum[128];
+
+	assert(d->bins == 128);
+	d->noise = 1;
+	for (uint64_t tick = 1; tick <= 56; tick++) {
+		for (int i = 0; i < d->bins; i++)
+			spectrum[i] = 1;
+		if (tick >= 30 && (tick - 30) % 6 < 3)
+			spectrum[c->bin] =
+			    25; /* Three-frame dots near 38 WPM. */
+		md_signal_frame(d, c, spectrum, tick, 0);
+		if (tick >= 53 && tick <= 55)
+			assert(!c->carrier && c->probability > .8f);
+		else
+			assert(c->probability < .1f);
+	}
 	md_delete(d);
 }
 
@@ -731,6 +794,8 @@ int main(void)
 	md_pressure_check();
 	md_duration_check();
 	md_stream_check();
+	md_slow_start_check();
+	md_weak_onset_check();
 	for (int pinned = 0; pinned <= 1; pinned++) {
 		md_live_latency_check(8000, 40, pinned);
 		md_live_latency_check(48000, 960, pinned);

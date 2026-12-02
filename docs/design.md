@@ -286,7 +286,7 @@ stays within the ten-bin guards; nearby signals can distract the search.
 
 Each channel normalizes power against a noise floor derived from an 11-tick
 running maximum, a 51-tick running minimum and exponential smoothing. Center
-amplitude minus shoulder-derived background gives prominence, capped at 200
+amplitude minus shoulder-derived background gives prominence, capped at 140
 for threshold adaptation. A 71-tick average drives carrier hysteresis: enter
 above envelope 1.3 and remain above 1.0. A 141-tick peak hold reports strength.
 
@@ -303,10 +303,11 @@ repeated shape, logarithm and square-root calculations.
 
 Additional extrema and averaging filters build an adaptive keying threshold.
 Prominence delayed by 23 nominal ticks, about 244 ms, is compared with that
-threshold and mapped through `tanh` to a preliminary key probability. Without
-carrier, the preliminary probability is 0.003. The short-term threshold tap
-uses a delay of 10 nominal ticks, preserving 13 ticks of lookahead relative
-to the key observation.
+threshold and mapped through `tanh` to a preliminary key probability when the
+envelope is at least 0.85. This lets short marks reach the decoder while the
+carrier envelope builds. Below 0.85, the preliminary probability is 0.003.
+The short-term threshold tap uses a delay of 10 nominal ticks, preserving 13
+ticks of lookahead relative to the key observation.
 
 A tonal-confidence gate caps this probability using delayed center-to-shoulder
 log-power contrast. Shoulder offsets blend from 4–8 bins to 6–10 bins as the
@@ -319,7 +320,7 @@ p_key = max(0.00005, min(preliminary_probability, confidence))
 ```
 
 High broadband amplitude alone is insufficient evidence for a mark. The current
-carrier flag, delayed features and latest timing estimate all affect the result.
+envelope, delayed features and latest timing estimate all affect the result.
 The extractor forwards `p_key`, the source frame and an envelope-based low-SNR
 flag to WFST. Carrier drop requests another convergence check; it is not EOF.
 
@@ -498,12 +499,14 @@ SNR. A 6-unit mark beam regressed the archived CER gate; the measured design
 retains 8 units for marks. The idle shortcut uses the widest beam, preserving
 its pruning guarantee.
 
-Rank selection keeps at most 100 candidates. Beam eligibility is computed once
-into a channel-owned 400-float score bank. A SIMDe four-lane maximum reduction
-and a first-match pass select each survivor. Equal scores keep the earliest
-candidate, preserving scalar tie behavior. The score bank follows selections
-and diversity penalties; acoustic scores are unchanged. All scans remain
-bounded by 400 candidates and 100 selections.
+Rank selection keeps at most 100 candidates. Stable insertion handles expansion
+from a single token, lists of at most two candidates, and acquisition lists of
+at most eight candidates. A diversity penalty cannot change the pick order of a
+two-candidate list, and acquisition skips diversity. Larger lists use heaps and
+a channel-owned 400-float score bank. A group with one remaining candidate can
+leave the heap immediately. Otherwise the heap updates the group's priority
+once after rescanning its remaining candidates. Equal scores keep the earliest
+candidate. All scans remain bounded by 400 candidates and 100 selections.
 
 SIMDe is a private, vendored header dependency, pinned to v0.8.2. The normal
 build adds no architecture flags or runtime dispatch: SIMDe uses the compiler's
@@ -569,11 +572,17 @@ commits and acquisition replays/drops; these are not confidence estimates.
 
 ## Acquisition, replay and finalization
 
-Initial text is withheld while statistics learn. Acoustic convergence still
+Initial text remains provisional while statistics learn. Acoustic convergence
 provides physical intervals. A per-channel ring retains 4,096 soft probabilities,
 low-SNR flags and original source ticks: about 43.5 seconds at default cadence.
 Overflow drops the oldest observation and increments a counter. A source-tick
 discontinuity restarts the cached sequence.
+
+Without a speed hint, the first few clean intervals can seed a different timing
+scale. The estimate requires plausible dot and dash lengths plus a short
+inter-element gap. A large departure from the default speed triggers one replay
+with the seeded timing and the broad acquisition variance floor. This can revise
+the live preview while the regular statistics window continues to fill.
 
 Acquisition can release through these paths:
 

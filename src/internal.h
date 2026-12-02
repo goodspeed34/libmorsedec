@@ -58,7 +58,7 @@ struct md_statistics {
 	double speed;
 	struct md_element window[14];
 	int count, learning, dirty, trained;
-	int acquisition_marks, acquisition_elements;
+	int acquisition_marks, acquisition_elements, acquisition_seeded;
 	uint64_t committed_end;
 };
 /* Timestamp bridge used by the unchanged extraction module. */
