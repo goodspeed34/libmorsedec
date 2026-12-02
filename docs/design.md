@@ -681,6 +681,12 @@ their existing revision behavior. If grammar beam pruning leaves no complete
 path, a bounded acoustic Viterbi pass supplies the safety decision using the
 same workspace.
 
+For adjacent digits, the word annotation pass uses the timing evidence when
+the estimated word-gap probability is below 25% or at least 75%. This keeps
+continuous digit groups together and preserves clear pauses between groups
+without adding numeric paths to the word graph. The character record retains
+the original gap probability.
+
 ### Snapshots and host transcripts
 
 Live snapshots can show the best acoustic token's uncommitted character history,

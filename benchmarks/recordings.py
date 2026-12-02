@@ -65,7 +65,7 @@ def decode(lib, path):
                 raise RuntimeError("Snapshot query failed")
             for i in range(count.value):
                 ch = chars[i]
-                if ch.word_type == MORSEDEC_WORD_PROVISIONAL
+                if ch.word_type == MORSEDEC_WORD_PROVISIONAL:
                     continue
                 records[ch.ordinal] = chr(ch.character) + " " * ch.word_end
 

@@ -370,15 +370,22 @@ void md_word_emit(const struct morsedec_decoder *d, struct md_channel *c,
 			int length = (int)md_clamp(current.length, 1, pos + 1);
 			int start = pos - length + 1;
 			for (int j = pos; j >= start; j--) {
-				w->chars[j].word_type =
+				struct morsedec_character *ch = &w->chars[j];
+				float gap = ch->word_space_probability;
+				int word_end = j == pos;
+
+				/* Let clear timing override the grammar's
+				 * preferred group lengths between digits. */
+				if ((word_end ? gap < .25f : gap >= .75f) &&
+				    ch->character >= '0' &&
+				    ch->character <= '9' && j + 1 < w->count &&
+				    w->chars[j + 1].character >= '0' &&
+				    w->chars[j + 1].character <= '9')
+					word_end = !word_end;
+				ch->word_type =
 				    (enum morsedec_word_type)current.kind;
-				w->chars[j].word_end =
-				    j == pos
-					? (w->chars[j].word_space_probability ==
-						   2
-					       ? 2
-					       : 1)
-					: 0;
+				ch->word_end =
+				    word_end ? (gap == 2 ? 2 : 1) : 0;
 			}
 			pos = start - 1;
 			if (pos >= 0)

@@ -526,10 +526,9 @@ static void md_audio_feed(struct morsedec_decoder *d, uint64_t *position,
 	}
 }
 
-static void md_audio_check(uint32_t rate)
+static void md_audio_check(uint32_t rate, const char *text)
 {
 	struct morsedec_decoder *d = md_direct(rate, 0);
-	const char *text = "TEST SOS";
 	uint64_t position = 0;
 	size_t dot = rate * 3 / 50; /* 20 WPM, without an initial speed hint. */
 	md_audio_feed(d, &position, 3 * rate, 0);
@@ -738,8 +737,9 @@ int main(void)
 	}
 	md_ham_qso_check();
 	md_public_lifecycle_check();
-	md_audio_check(8000);
-	md_audio_check(48000);
+	md_audio_check(8000, "TEST SOS");
+	md_audio_check(48000, "TEST SOS");
+	md_audio_check(8000, "TEST 1234567890 1234 567 890");
 	printf("WFST: %zu bytes/channel, %d nodes, max emission delay %.0f "
 	       "ms, %.2f CPU us/frame\n",
 	       sizeof(struct md_wfst_decoder), MD_WFST_GRAPH_NODES,
