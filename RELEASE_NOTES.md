@@ -1,6 +1,22 @@
-# libmorsedec 0.3.0
+# libmorsedec release notes
 
-## Live decoding
+## 0.3.1
+
+- Preserve short tonal marks while the carrier detector is locking on. Use
+  early timing evidence to seed a different sending speed and replay buffered
+  observations when it differs substantially from the default.
+- Use pause timing to preserve spacing between adjacent digits.
+- Reduce decoder CPU work with direct ranking for small candidate lists,
+  cheaper diversity scans, and cached comparisons of timing histories.
+- In a synthetic Gaussian-noise sweep, 44 of 48 unclipped 20 WPM recordings
+  at −5 dB had at most 5% character errors. SNR uses key-down tone power
+  relative to noise in a 2.5 kHz bandwidth.
+
+The public API and shared-library ABI 2 are compatible with 0.3.0.
+
+## 0.3.0
+
+### Live decoding
 
 - The decoder shows provisional characters while it learns sending speed and
   resolves competing interpretations. In clean generated `CQ DE TEST` at 16–24
@@ -11,7 +27,7 @@
   revisions and removals. Replace the previous text for that channel when
   consuming a snapshot.
 
-## Decoder and build changes
+### Decoder and build changes
 
 - The streaming decoder uses a weighted finite-state transducer and a bounded
   character lattice to rescore competing interpretations with word context.
@@ -22,7 +38,7 @@
 - The live tools support MSYS2 MINGW64. The library can also be built with
   parallel processing or command-line tools disabled.
 
-## Upgrading from 0.2.0
+### Upgrading from 0.2.0
 
 - Rebuild applications against the new header and shared-library ABI 2. Public
   floating-point parameters, results, and struct fields now use `float`.

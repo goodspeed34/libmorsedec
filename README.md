@@ -15,7 +15,7 @@ and approximately 10.625 ms hop. The analysis band, FFT length, hop and channel
 capacity are configurable too. There is no 8 kHz input requirement or internal
 resampling to 8 kHz. See [decoder design and architecture](docs/design.md)
 for module responsibilities, signal processing, timing, and implementation tradeoffs.
-See the [0.3.0 release notes](RELEASE_NOTES.md) for changes and migration steps.
+See the [release notes](RELEASE_NOTES.md) for changes and migration steps.
 
 ## Build
 
