@@ -815,21 +815,22 @@ current decoder had fewer errors in 768 cases, more in two, and tied in 166.
 This is a large aggregate accuracy improvement, with two known per-case
 regressions.
 
-| Input | `v0.2.0` median | Current median | Speedup |
-| --- | ---: | ---: | ---: |
-| Clean mono WAV | 39.612 ms | 26.274 ms | 1.51× |
-| Noisy mono WAV | 16.726 ms | 10.874 ms | 1.54× |
-| Overlapping-carrier mono WAV | 16.720 ms | 9.889 ms | 1.69× |
-| One mono stream with 32 carriers, one worker | 107.912 ms | 62.186 ms | 1.74× |
-| One mono stream with 32 carriers, automatic workers | 107.912 ms | 57.356 ms | 1.88× |
+| Input | Metric | `v0.2.0` median | Current median | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| Clean mono WAV | CPU time | 39.612 ms | 26.274 ms | 1.51× |
+| Noisy mono WAV | CPU time | 16.726 ms | 10.874 ms | 1.54× |
+| Overlapping-carrier mono WAV | CPU time | 16.720 ms | 9.889 ms | 1.69× |
+| Mono stream with 32 carriers, one worker | Wall time | 107.912 ms | 62.186 ms | 1.74× |
+| Mono stream with 32 carriers, one worker | CPU time | 107.811 ms | 62.123 ms | 1.74× |
+| Mono stream with 32 carriers, automatic workers | Wall time | 107.912 ms | 57.356 ms | 1.88× |
+| Mono stream with 32 carriers, automatic workers | CPU time | 107.811 ms | 80.962 ms | 1.33× |
 
 The 32-carrier case processed 1,200 hops per repetition, with five repetitions
 per process run and seven alternating runs per build. It had 32 active channels
-and no deadline misses. Automatic mode used two workers and spent 80.962 ms of
-CPU versus 107.811 ms for the release baseline; the single-worker current build
-spent 62.123 ms of CPU. This throughput case measures scheduling and output
-agreement; its output digest differs from the release and is not an accuracy
-check. The generated-message corpus supplies the accuracy comparison above.
+and no deadline misses. Automatic mode used two workers. This throughput case
+measures scheduling and output agreement; its output digest differs from the
+release and is not an accuracy check. The generated-message corpus supplies
+the accuracy comparison above.
 
 The clean, noisy and overlap medians use 45 measured decode samples per input.
 Corpus reports and raw run artifacts are generated under ignored
