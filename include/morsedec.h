@@ -137,6 +137,13 @@ md_new_iq_with_threads(const struct morsedec_config *config, size_t threads);
 MORSEDEC_API size_t md_get_thread_count(const morsedec_decoder_t *decoder);
 MORSEDEC_API void md_delete(morsedec_decoder_t *decoder); /* NULL is OK. */
 MORSEDEC_API int md_reset(morsedec_decoder_t *decoder);
+/* Move I/Q tracks by shift_hz (new offset minus old offset) before feeding
+ * samples or spectra at the new center. Use the new band's I/Q bounds.
+ * Tracks with room for their FFT guard bins retain IDs, pins and text.
+ * The shift magnitude may be at most the sample rate. A band size change
+ * may allocate; on failure the old tuning is retained. */
+MORSEDEC_API int md_retune_iq(morsedec_decoder_t *decoder, double shift_hz,
+			      float min_frequency, float max_frequency);
 MORSEDEC_API int md_get_geometry(const morsedec_decoder_t *decoder,
 				 struct morsedec_geometry *geometry);
 /* Arbitrary chunk sizes; mono normalized PCM floats or signed 16-bit PCM.

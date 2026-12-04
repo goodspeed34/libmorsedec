@@ -11,6 +11,7 @@ manual_pages = files(
   'md_new_iq.3',
   'md_delete.3',
   'md_reset.3',
+  'md_retune_iq.3',
   'md_get_geometry.3',
   'md_process.3',
   'md_process_s16.3',

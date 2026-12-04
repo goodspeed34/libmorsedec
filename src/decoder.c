@@ -80,6 +80,29 @@ static int configure(struct morsedec_decoder *d,
 	return MORSEDEC_SUCCESS;
 }
 
+static void md_free_band(struct morsedec_decoder *d)
+{
+	free(d->power);
+	free(d->smooth);
+	free(d->ratio);
+	free(d->peaks);
+	free(d->zero_spectrum);
+	free(d->history);
+}
+
+static int md_alloc_band(struct morsedec_decoder *d)
+{
+	size_t bins = (size_t)d->bins;
+	d->power = calloc(bins, sizeof(float));
+	d->smooth = calloc(bins, sizeof(float));
+	d->ratio = calloc(bins, sizeof(float));
+	d->peaks = calloc(bins, 1);
+	d->zero_spectrum = calloc(bins, sizeof(float));
+	d->history = calloc(bins * (size_t)d->history_size, sizeof(float));
+	return d->power && d->smooth && d->ratio && d->peaks &&
+	       d->zero_spectrum && d->history;
+}
+
 static morsedec_decoder_t *new_decoder(const struct morsedec_config *config,
 				       int iq, size_t threads)
 {
@@ -112,20 +135,15 @@ static morsedec_decoder_t *new_decoder(const struct morsedec_config *config,
 		errno = EOVERFLOW;
 		goto fail;
 	}
-	d->power = calloc((size_t)d->bins, sizeof(float));
-	d->smooth = calloc((size_t)d->bins, sizeof(float));
-	d->ratio = calloc((size_t)d->bins, sizeof(float));
-	d->peaks = calloc((size_t)d->bins, 1);
-	d->zero_spectrum = calloc((size_t)d->bins, sizeof(float));
-	d->history =
-	    calloc((size_t)d->bins * (size_t)d->history_size, sizeof(float));
+	if (!md_alloc_band(d)) {
+		errno = ENOMEM;
+		goto fail;
+	}
 	d->history_silent = calloc((size_t)d->history_size, 1);
 	d->channels = calloc(d->config.max_channels, sizeof(*d->channels));
 	d->order = calloc(d->config.max_channels, sizeof(*d->order));
 	d->jobs = calloc(d->config.max_channels, sizeof(*d->jobs));
-	if (!d->power || !d->smooth || !d->ratio || !d->peaks ||
-	    !d->zero_spectrum || !d->history || !d->history_silent ||
-	    !d->channels || !d->order || !d->jobs) {
+	if (!d->history_silent || !d->channels || !d->order || !d->jobs) {
 		errno = ENOMEM;
 		goto fail;
 	}
@@ -190,12 +208,7 @@ void md_delete(morsedec_decoder_t *d)
 	free(d->audio);
 	free(d->quadrature);
 	free(d->window);
-	free(d->power);
-	free(d->smooth);
-	free(d->ratio);
-	free(d->peaks);
-	free(d->zero_spectrum);
-	free(d->history);
+	md_free_band(d);
 	free(d->history_silent);
 	if (d->channels)
 		for (size_t i = 0; i < d->config.max_channels; i++)
@@ -225,6 +238,7 @@ int md_reset(morsedec_decoder_t *d)
 	for (size_t i = 0; i < d->config.max_channels; i++)
 		d->channels[i].used = 0;
 	d->frames = 0;
+	d->retune_remainder = 0;
 	d->count = 0;
 	d->current = NULL;
 	d->sample_pos = d->hop_fill = 0;
@@ -232,6 +246,127 @@ int md_reset(morsedec_decoder_t *d)
 	d->band_silent = 1;
 	d->mode = d->flushed = 0;
 	d->noise = 0;
+	return MORSEDEC_SUCCESS;
+}
+
+static void md_shift_row(float *dst, int dst_bins, const float *src,
+			 int src_bins, int64_t delta)
+{
+	int64_t start = delta > 0 ? delta : 0;
+	int64_t end = delta + src_bins;
+	if (end > dst_bins)
+		end = dst_bins;
+	if (start >= end) {
+		memset(dst, 0, (size_t)dst_bins * sizeof(*dst));
+		return;
+	}
+	memmove(dst + start, src + (start - delta),
+		(size_t)(end - start) * sizeof(*dst));
+	memset(dst, 0, (size_t)start * sizeof(*dst));
+	memset(dst + end, 0, (size_t)(dst_bins - end) * sizeof(*dst));
+}
+
+static void md_shift_input(struct morsedec_decoder *d, double shift_hz)
+{
+	if (!shift_hz || d->silent_samples == d->geometry.fft_size)
+		return;
+	/* Rotate buffered I/Q into the new frame of reference. Use unit
+	 * phase at the next sample so phase-continuous retunes can straddle
+	 * an FFT window without a synthetic frequency step. */
+	double angle = 6.283185307179586 * shift_hz / d->geometry.sample_rate;
+	double step_re = cos(angle), step_im = sin(angle);
+	size_t n = d->geometry.fft_size;
+	double re = cos(-angle * n), im = sin(-angle * n);
+	for (size_t i = 0, pos = d->sample_pos; i < n; i++) {
+		float x = d->audio[pos], y = d->quadrature[pos];
+		d->audio[pos] = (float)(x * re - y * im);
+		d->quadrature[pos] = (float)(x * im + y * re);
+		double next_re = re * step_re - im * step_im;
+		im = re * step_im + im * step_re;
+		re = next_re;
+		if (++pos == n)
+			pos = 0;
+	}
+}
+
+int md_retune_iq(morsedec_decoder_t *d, double shift_hz, float min_frequency,
+		 float max_frequency)
+{
+	if (!d || !d->iq || d->flushed ||
+	    !(fabs(shift_hz) <= d->geometry.sample_rate))
+		return md_fail(EINVAL);
+	struct morsedec_decoder layout = {.iq = 1};
+	struct morsedec_config config = d->config;
+	config.min_frequency = min_frequency;
+	config.max_frequency = max_frequency;
+	if (!configure(&layout, &config))
+		return MORSEDEC_FAILURE;
+
+	double shift = shift_hz / d->geometry.bin_spacing + d->retune_remainder;
+	int64_t rounded = (int64_t)floor(shift + .5);
+	int64_t delta = (int64_t)d->first_bin - layout.first_bin + rounded;
+	int resize = layout.bins != d->bins;
+	struct morsedec_decoder *target = resize ? &layout : d;
+	if (resize && !md_alloc_band(target)) {
+		md_free_band(target);
+		return md_fail(ENOMEM);
+	}
+	if (resize || delta) {
+		md_shift_row(target->smooth, layout.bins, d->smooth, d->bins,
+			     delta);
+		md_shift_row(target->ratio, layout.bins, d->ratio, d->bins,
+			     delta);
+		for (int row = 0; row < d->history_size; row++) {
+			if (d->history_silent[row])
+				continue;
+			md_shift_row(
+			    target->history + (size_t)row * layout.bins,
+			    layout.bins, d->history + (size_t)row * d->bins,
+			    d->bins, delta);
+		}
+	}
+	if (resize) {
+		md_free_band(d);
+		d->power = layout.power;
+		d->smooth = layout.smooth;
+		d->ratio = layout.ratio;
+		d->peaks = layout.peaks;
+		d->zero_spectrum = layout.zero_spectrum;
+		d->history = layout.history;
+	}
+	if (delta <= -(int64_t)d->bins || delta >= layout.bins) {
+		memset(d->audio, 0, d->geometry.fft_size * sizeof(*d->audio));
+		memset(d->quadrature, 0,
+		       d->geometry.fft_size * sizeof(*d->quadrature));
+		memset(d->history_silent, 1, (size_t)d->history_size);
+		d->silent_samples = d->geometry.fft_size;
+		d->noise = 0;
+	} else {
+		md_shift_input(d, shift_hz);
+	}
+	d->config = config;
+	d->geometry = layout.geometry;
+	d->first_bin = layout.first_bin;
+	d->bins = layout.bins;
+	d->retune_remainder = shift - rounded;
+	memset(d->power, 0, (size_t)d->bins * sizeof(*d->power));
+	memset(d->peaks, 0, (size_t)d->bins * sizeof(*d->peaks));
+
+	size_t survivors = 0;
+	for (size_t i = 0; i < d->count; i++) {
+		struct md_channel *c = d->order[i];
+		int64_t bin = c->bin + delta;
+		if (bin < 10 || bin >= d->bins - 10) {
+			if (d->current == c)
+				d->current = NULL;
+			c->used = 0;
+		} else {
+			c->bin = (int)bin;
+			d->order[survivors++] = c;
+		}
+	}
+	d->count = survivors;
+	md_band_select(d);
 	return MORSEDEC_SUCCESS;
 }
 

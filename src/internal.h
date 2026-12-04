@@ -190,7 +190,7 @@ struct morsedec_decoder {
 	struct morsedec_geometry geometry;
 	int first_bin, bins, history_size, warmup, merge_period;
 	int silent_channel_limit;
-	double tick_scale;
+	double tick_scale, retune_remainder;
 	float band_decay, peak_decay, floor_decay;
 	uint64_t frames, next_id;
 	int mode, flushed, iq;

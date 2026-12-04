@@ -1,0 +1,46 @@
+.\" SPDX-License-Identifier: GPL-3.0-or-later
+.TH MD_RETUNE_IQ 3 "2026-12-04" "libmorsedec 0.3.2" "Library Functions Manual"
+.SH NAME
+md_retune_iq \- move I/Q decoder tracks when the receiver center changes
+.SH SYNOPSIS
+.nf
+#include <morsedec.h>
+
+int md_retune_iq(morsedec_decoder_t *decoder, double shift_hz,
+                 float min_frequency, float max_frequency);
+.fi
+.SH DESCRIPTION
+Call between input blocks, before feeding samples or spectra at the new
+center. A carrier's new I/Q offset equals its previous offset plus
+.IR shift_hz .
+For example, increasing the radio's DDS by 3 kHz requires a shift of
+minus 3000 Hz.
+.PP
+The new frequency bounds use the same rules as
+.BR md_new_iq (3).
+Tracks with room for their FFT guard bins retain their IDs, pins, learned
+timing and messages. Tracks outside that range are dropped. Positions are
+quantized to the FFT grid. Buffered I/Q and overlapping spectral history
+are translated. New bins start with empty spectral history.
+.PP
+Changing the number of bins may allocate storage. The sample rate, FFT
+size and frame count are preserved. Serialize calls on the same handle.
+.SH RETURN VALUE
+Returns MORSEDEC_SUCCESS (1) on success or MORSEDEC_FAILURE (0) with
+.I errno
+set on failure. Failure leaves the decoder at its previous tuning.
+.SH ERRORS
+.TP
+.B EINVAL
+The handle is null, audio-only or flushed, the shift is non-finite or
+exceeds the sample rate in magnitude, or the bounds are invalid.
+.TP
+.B EOVERFLOW
+The new spectral history exceeds the representable allocation size.
+.TP
+.B ENOMEM
+Storage for the new band could not be allocated.
+.SH SEE ALSO
+.BR md_new_iq (3),
+.BR md_reset (3),
+.BR md_get_geometry (3)

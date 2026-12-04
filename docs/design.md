@@ -287,6 +287,12 @@ Existing tracks suppress candidates within two bins. Periodic merging handles
 tracks within three bins, preferring pins and selected decoding tracks, then
 carrier presence and retained message length.
 
+An I/Q center change translates track bins and overlapping spectral history.
+Surviving tracks keep their IDs, timing and transcript. The buffered I/Q ring
+is mixed into the new frequency frame using unit phase at the boundary, so
+phase-continuous retunes can span an FFT window. A bandwidth change may resize
+the band buffers while retaining the FFT plan and worker pool.
+
 The shared noise estimate is the upper median of up to 40 central retained bins,
 refreshed every `frames(32)` frames. It assumes that this band region provides
 useful background evidence.

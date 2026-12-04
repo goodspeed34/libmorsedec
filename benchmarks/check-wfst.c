@@ -768,8 +768,65 @@ static void md_float_check(void)
 		       "Public output uses float");
 }
 
+static void md_iq_feed(morsedec_decoder_t *d, double *phase, int hz,
+		       size_t count, int keyed)
+{
+	float samples[254];
+	double step = 6.283185307179586 * hz / d->geometry.sample_rate;
+	while (count) {
+		size_t size = count < 127 ? count : 127;
+		for (size_t i = 0; i < size; i++) {
+			samples[2 * i] = keyed ? .3f * cos(*phase) : 0;
+			samples[2 * i + 1] = keyed ? .3f * sin(*phase) : 0;
+			*phase += step;
+		}
+		assert(md_process_iq(d, samples, size));
+		count -= size;
+	}
+}
+
+static void md_iq_retune_check(void)
+{
+	static const char key[] = "1010100011101110111000101010000000";
+	struct morsedec_config config;
+	md_config_init(&config);
+	config.min_frequency = -2000;
+	config.max_frequency = 3400;
+	morsedec_decoder_t *d = md_new_iq_with_threads(&config, 1);
+	assert(d && md_pin_frequency(d, 700));
+	uint64_t id = d->current->id;
+	assert(md_channel_new(d, 20));
+	double phase = 0;
+	size_t dot = config.sample_rate * 6 / 100;
+	md_iq_feed(d, &phase, 700, config.sample_rate, 0);
+	for (int repeat = 0; repeat < 2; repeat++)
+		for (size_t i = 0; key[i]; i++)
+			md_iq_feed(d, &phase, 700, dot, key[i] == '1');
+	char before[80], after[80];
+	size_t required;
+	assert(md_get_text(d, id, before, sizeof(before), &required) &&
+	       strlen(before) >= 3);
+	md_iq_feed(d, &phase, 700, dot / 2, 1);
+	uint64_t frame = d->frames;
+	assert(!md_retune_iq(d, NAN, -3000, 3000));
+	assert(!md_retune_iq(d, -2503, 3000, -3000));
+	assert(d->current->id == id && d->frames == frame);
+	assert(md_retune_iq(d, -2503, -3900, 300));
+	assert(d->count == 1 && d->current->id == id && d->current->pinned);
+	assert(d->frames == frame && fabs(md_get_frequency(d) + 1803) < 8);
+	assert(md_get_text(d, id, after, sizeof(after), &required) &&
+	       !strcmp(before, after));
+	md_iq_feed(d, &phase, -1803, dot - dot / 2, 1);
+	for (size_t i = 1; key[i]; i++)
+		md_iq_feed(d, &phase, -1803, dot, key[i] == '1');
+	assert(md_flush(d));
+	md_text_check(d, "SOS SOS SOS");
+	md_delete(d);
+}
+
 int main(void)
 {
+	md_iq_retune_check();
 	md_float_check();
 	md_float_filter_check();
 	assert(md_wfst_graph_valid());
