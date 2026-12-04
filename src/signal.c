@@ -97,6 +97,7 @@ void md_channel_init(struct morsedec_decoder *d, struct md_channel *c, int bin)
 	c->bin = bin;
 	c->used = 1;
 	c->id = ++d->next_id;
+	c->admitted_frame = d->frames;
 	c->next_frame = d->frames > (uint64_t)d->history_size
 			    ? d->frames - d->history_size + 1
 			    : 1;
@@ -155,8 +156,6 @@ static void md_signal_state_step(const struct morsedec_decoder *d,
 	} else if (c->state == 2) {
 		if (c->pinned) {
 			c->state = 1;
-			c->age = 0;
-		} else if (c->carrier) {
 			c->age = 0;
 		} else if (++c->age > md_frames(d, 200)) {
 			c->state = 3;

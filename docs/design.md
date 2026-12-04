@@ -275,10 +275,17 @@ For each input frame, `md_band_frame()`:
 Peakiness compares smoothed power with the larger shoulder power five bins to
 either side. After eight nominal ticks of startup, local maxima above 7.5
 become candidates. Once the 200-tick history fills, the threshold drops to 3.5.
-A new channel replays the retained history. Existing tracks suppress candidates
-within two bins. Periodic merging handles tracks within three bins, preferring
-pins and selected decoding tracks, then carrier presence and retained message
-length.
+Before allocating a slot, the band manager checks for an onset using two recent
+power observations and the spectrum roughly 53 ms earlier. A new channel replays
+the retained history to recover the onset. At capacity, the strongest qualifying
+onset can replace a track that has spent at least roughly one second acquiring
+without decoder progress. Pinned and decoding tracks and tracks with text are
+protected. Unkeyed carriers eventually release their slots even while power
+persists.
+
+Existing tracks suppress candidates within two bins. Periodic merging handles
+tracks within three bins, preferring pins and selected decoding tracks, then
+carrier presence and retained message length.
 
 The shared noise estimate is the upper median of up to 40 central retained bins,
 refreshed every `frames(32)` frames. It assumes that this band region provides

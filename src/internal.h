@@ -161,7 +161,7 @@ struct md_message {
 	size_t count;
 };
 struct md_channel {
-	uint64_t id, next_frame, decode_frame;
+	uint64_t id, next_frame, decode_frame, admitted_frame;
 	int used, bin, state, age, last_signal, pinned, changed;
 	float offset, floor, envelope, strength, probability, square, power;
 	int mean_length, carrier, quiet;

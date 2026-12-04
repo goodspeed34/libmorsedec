@@ -183,6 +183,70 @@ static void md_band_find_peaks(unsigned char *peaks, const float *ratio, int n,
 	}
 }
 
+static const float *md_band_history(const struct morsedec_decoder *d, int ago)
+{
+	size_t row = (d->frames - (uint64_t)ago) % (uint64_t)d->history_size;
+	return d->history_silent[row] ? d->zero_spectrum
+				      : d->history + row * (size_t)d->bins;
+}
+
+static void md_band_remove(struct morsedec_decoder *d, size_t index)
+{
+	struct md_channel *c = d->order[index];
+	if (d->current == c)
+		d->current = NULL;
+	c->used = 0;
+	d->count--;
+	memmove(d->order + index, d->order + index + 1,
+		(d->count - index) * sizeof(*d->order));
+}
+
+static void md_band_admit(struct morsedec_decoder *d, const float *s)
+{
+	const float *recent = md_band_history(d, 1);
+	const float *earlier = md_band_history(d, md_frames(d, 5));
+	int best = -1;
+	for (int i = 10; i < d->bins - 10; i++) {
+		if (!d->peaks[i])
+			continue;
+		/* Look for an onset across two observations. Peakiness alone
+		 * also fires on steady carriers and random noise maxima. */
+		float baseline = md_max(earlier[i - 1], earlier[i]);
+		baseline = md_max(baseline, earlier[i + 1]);
+		float mark = md_min(s[i], recent[i]);
+		float shoulder = md_max(s[i - 5], s[i + 5]);
+		if (mark <= 2.5 * baseline || mark <= 2 * (double)shoulder)
+			continue;
+		if (d->count < d->config.max_channels) {
+			md_channel_new(d, i);
+			for (int j = -2; j <= 2; j++)
+				d->peaks[i + j] = 0;
+		} else if (best < 0 || s[i] > s[best]) {
+			best = i;
+		}
+	}
+	if (best < 0)
+		return;
+
+	size_t victim = d->count;
+	uint64_t grace = (uint64_t)md_frames(d, 100);
+	for (size_t i = 0; i < d->count; i++) {
+		const struct md_channel *c = d->order[i];
+		if (c->pinned || c->state == 1 || c->message.count ||
+		    c->preview.count || c->decode_frame ||
+		    d->frames - c->admitted_frame < grace)
+			continue;
+		if (victim == d->count || c->state > d->order[victim]->state ||
+		    (c->state == d->order[victim]->state &&
+		     c->power < d->order[victim]->power))
+			victim = i;
+	}
+	if (victim != d->count) {
+		md_band_remove(d, victim);
+		md_channel_new(d, best);
+	}
+}
+
 static void md_band_process(struct morsedec_decoder *d, const float *s,
 			    int silent)
 {
@@ -222,25 +286,15 @@ static void md_band_process(struct morsedec_decoder *d, const float *s,
 	for (size_t i = 0; i < d->count;) {
 		struct md_channel *c = d->order[i];
 		if (c->state == 3 && !c->pinned) {
-			if (d->current == c)
-				d->current = NULL;
-			c->used = 0;
-			memmove(d->order + i, d->order + i + 1,
-				(d->count - i - 1) * sizeof(*d->order));
-			d->count--;
+			md_band_remove(d, i);
 		} else {
 			for (int j = -2; j <= 2; j++)
 				d->peaks[c->bin + j] = 0;
 			i++;
 		}
 	}
-	for (int i = 10; !silent && i < n - 10; i++) {
-		if (d->peaks[i] && d->count < d->config.max_channels) {
-			md_channel_new(d, i);
-			for (int j = -2; j <= 2; j++)
-				d->peaks[i + j] = 0;
-		}
-	}
+	if (!silent && d->frames > (uint64_t)md_frames(d, 5))
+		md_band_admit(d, s);
 	if (merge && silent) {
 		d->noise = 0;
 	} else if (merge) {

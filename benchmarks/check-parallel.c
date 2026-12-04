@@ -550,8 +550,45 @@ static void *independent(void *argument)
 }
 #endif
 
+static void channel_admission_case(void)
+{
+	struct morsedec_config config;
+	md_config_init(&config);
+	config.max_channels = 2;
+	morsedec_decoder_t *d = md_new_with_threads(&config, 1);
+	assert(d && md_pin_frequency(d, 350));
+	uint64_t pinned = d->current->id;
+	float spectrum[128];
+	assert(d->bins == sizeof(spectrum) / sizeof(*spectrum));
+	for (int i = 0; i < d->bins; i++)
+		spectrum[i] = .001f;
+	for (int i = 0; i < 16; i++)
+		assert(md_process_spectrum(d, spectrum, d->bins));
+
+	spectrum[48] = 1;
+	for (int i = 0; i < 120; i++)
+		assert(md_process_spectrum(d, spectrum, d->bins));
+	assert(d->count == 2 && d->order[1]->bin == 48);
+	uint64_t original = d->order[1]->id;
+
+	/* An onset takes the unconfirmed slot and leaves the pin intact. */
+	spectrum[90] = 2;
+	for (int i = 0; i < 8; i++)
+		assert(md_process_spectrum(d, spectrum, d->bins));
+	assert(d->count == 2 && d->order[0]->id == pinned);
+	assert(d->order[1]->bin == 90 && d->order[1]->id != original);
+
+	/* Persistent, unkeyed power retires and cannot claim the slot again
+	 * until another onset. */
+	for (int i = 0; i < 900; i++)
+		assert(md_process_spectrum(d, spectrum, d->bins));
+	assert(d->count == 1 && d->order[0]->id == pinned);
+	md_delete(d);
+}
+
 int main(void)
 {
+	channel_admission_case();
 	assert(!md_get_thread_count(NULL));
 	band_arithmetic_case();
 	idle_chunk_case(0);
